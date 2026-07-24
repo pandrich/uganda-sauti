@@ -1,0 +1,582 @@
+---
+title: "UTCI Analysis"
+format: html
+editor: visual
+---
+
+# Environment Setup
+
+```{r setup}
+# Packages
+library(tidyverse)
+library(tidyterra)
+library(sf)
+library(paletteer)
+library(patchwork)
+
+# Path Structure
+root <- rprojroot::has_file("uganda-sauti.Rproj")$make_fix_file()
+raw_data_dir <- root("data/raw")
+spei_data_dir <- root("data/raw/climate")
+proc_data_dir <- root("data/processed/climate/spei")
+dir.create(proc_data_dir, showWarnings = FALSE)
+fig_dir <- root("figures")
+```
+
+# Parameters
+
+```{r}
+country_coords <- c(29.55, 35.05, -1.49, 4.4)
+```
+
+# Functions
+
+```{r}
+build_spei <- function(rast_spei, adm_shapes, start_date) {
+  print(paste0("Starting SPEI data processing"))
+  rast_times <- terra::time(rast_spei)
+  ids <- which(rast_times >= start_date)
+  rast_spei <- rast_spei %>% terra::subset(ids)
+  dates <- as.character(terra::time(rast_spei))
+  df_spei <- (
+      rast_spei
+      %>% exactextractr::exact_extract(
+        adm_shapes,
+        fun = "weighted_mean",
+        weights = "area",
+        max_cells_in_memory = 176067000,
+        append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+        progress = FALSE
+      )
+    )
+  colnames(df_spei) <- c("adm1_name", "adm2_name", "adm3_name", "adm4_name", dates)
+  df_spei <- (
+    df_spei
+    %>% pivot_longer(
+      cols = -c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+      names_to = "date",
+      values_to = "spei"
+    )
+    %>% mutate(
+      date = as.Date(date, format = "%Y-%m-%d")
+    )
+  )
+  df_spei %>% write_csv(file.path(proc_data_dir, "spei_by_adm4.csv"))
+  df_spei
+}
+
+build_weighted_spei <- function(
+    rast_spei, 
+    rast_pop, 
+    adm_pop,
+    adm_shapes, 
+    start_date, 
+    age_disag = FALSE
+  ) {
+  if (age_disag) {
+    file_name = "age_weighted_spei_by_adm4"
+  } else {
+    file_name = "weighted_spei_by_adm4"
+  }
+  dfs_spei_times <- list()
+  rast_times <- terra::time(rast_spei)
+  ids <- which(rast_times >= start_date)
+  start_id <- ids[1]
+  rast_times <- rast_times[ids]
+  thresholds <- round(quantile(seq_along(rast_times), probs = c(0, 0.25, 0.5, 0.75, 1)))
+  for (i in seq_along(rast_times)) {
+    if (i %in% thresholds) {
+      thresh_idx <- which(thresholds == i)
+      print(paste0(names(thresh_idx), " complete"))
+    }
+    rast_spei_time  <- (
+      rast_spei[[paste0("spei_", start_id + i - 1)]]
+      %>% terra::crop(terra::ext(country_coords))
+    )
+    rast_spei_time_fine <- terra::resample(rast_spei_time, rast_pop)
+    rast_spei_weighted <- rast_spei_time_fine * rast_pop
+    dfs_spei_times[[i]] <- (
+      rast_spei_weighted
+      %>% exactextractr::exact_extract(
+        adm_shapes,
+        fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+        max_cells_in_memory = 176067000,
+        append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+        progress = FALSE
+      )
+      %>% merge(
+        adm_pop,
+        by = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+        all.x = TRUE
+      )
+      %>% mutate(
+        date = as.Date(rast_times[[i]], format = "%Y-%m-%d"),
+        spei = (result / pop)
+      )
+    )
+  }
+  df_spei <- (
+    bind_rows(dfs_spei_times)
+    %>% select(-c(pop, result))
+  )
+  df_spei %>% write_csv(file.path(proc_data_dir, paste0(file_name, ".csv")))
+  df_spei
+}
+```
+
+# Data Import
+
+## Geographies
+
+From: https://data.humdata.org/dataset/cod-ab-uga
+
+```{r}
+sf_uga <- (
+  st_read(
+    dsn = file.path(
+      raw_data_dir,
+      "geographies",
+      "uga_admin_boundaries",
+      "uga_admin4.geojson"
+    )
+  )
+  %>% select(
+    adm1_name,
+    adm2_name,
+    adm3_name,
+    adm4_name,
+    lon = center_lon,
+    lat = center_lat
+  )
+)
+```
+
+## All Population
+
+### Uganda
+
+```{r}
+rast_pop <- (
+  terra::rast(
+    file.path(raw_data_dir, "population", "uga_pop_2024_CN_1km_R2025A_UA_v1.tif")
+  )
+  %>% rename(
+    pop = global_pop_2024_CN_1km_R2025A_v1
+  )
+)
+```
+
+```{r}
+adm_pop <- (
+  rast_pop
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name")
+  )
+  %>% rename(
+    pop = result
+  )
+)
+```
+
+## 10-19 Female Population
+
+For each country we consider the population at the year closest to that of the survey.
+
+```{r}
+# Age brackets to consider
+ages <- c(10, 15)
+```
+
+```{r}
+rast_pops <- list()
+for (i in seq_along(ages)) {
+  rast_pops[[i]] <- (
+    terra::rast(
+      file.path(
+        raw_data_dir, 
+        "population", 
+        "uga_agesex_structures_2024_CN_1km_R2025A_UA_v1",
+        sprintf("uga_f_%02d_2024_CN_1km_R2025A_UA_v1.tif", ages[[i]])
+      )
+    )
+    %>% rename(
+      pop = sprintf("global_f_%02d_2024_CN_1km_R2025A_v1", ages[[i]])
+    )
+  )
+}
+
+rast_popf_10_19 <- (
+  sum(terra::rast(rast_pops))
+  %>% rename(
+    pop = sum
+  )
+)
+```
+
+```{r}
+adm_popf_10_19 <- (
+  rast_popf_10_19
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name")
+  )
+  %>% rename(
+    pop = result
+  )
+)
+```
+
+## SPEI
+
+Data obtained using the Climate Data Store API
+
+```{r}
+rast_spei <- terra::rast(
+  file.path(
+    raw_data_dir, 
+    "climate",
+    "spei01.nc"
+  )
+)
+n_layers <- terra::nlyr(rast_spei)
+```
+
+# Method Outline
+
+```{r}
+# For plotting
+xlims <- c(29.55, 35.04)
+ylims <- c(-1.49, 4.25)
+plot_extent <- terra::ext(xlims[1] - 0.5, xlims[2] + 0.5, ylims[1] - 0.5, ylims[2] + 0.5)
+date <- terra::time(rast_spei)[[n_layers]]
+```
+
+```{r}
+rast_spei_uga  <- (
+  rast_spei[[paste0("spei_", n_layers)]]
+  %>% terra::crop(terra::ext(country_coords))
+)
+```
+
+## SPEI in country
+
+```{r}
+#| fig-width: 5
+#| fig-height: 4
+(
+  ggplot()
+  + geom_spatraster(
+    data = rast_spei_uga,
+    mapping = aes(fill = !!sym(paste0("spei_", n_layers)))
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+    # linewidth = 1.1
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + labs(
+    fill = "SPEI"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "spei_static.png",
+  width = 5,
+  height = 4
+)
+```
+
+## Downsample one time step
+
+```{r}
+rast_spei_fine <- terra::resample(rast_spei_uga, rast_pop)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 4
+(
+  ggplot()
+  + geom_spatraster(
+    data = rast_spei_fine %>% terra::crop(plot_extent),
+    mapping = aes(fill = !!sym(paste0("spei_", n_layers)))
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "SPEI"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "spei_fine_static.png",
+  width = 5,
+  height = 4
+)
+```
+
+## Population scaled SPEI
+
+```{r}
+rast_spei_weighted <- rast_spei_fine * rast_pop
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+p1 <- (
+  ggplot()
+  + geom_spatraster(
+    data = rast_pop %>% terra::crop(plot_extent),
+    mapping = aes(fill = pop)
+  )
+  + scale_fill_paletteer_c(
+    "scico::devon",
+    na.value = "transparent",
+    direction = -1
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "Population"
+  )
+)
+
+p2 <- (
+  ggplot()
+  + geom_spatraster(
+    data = rast_spei_weighted %>% terra::crop(plot_extent),
+    mapping = aes(fill = !!sym(paste0("spei_", n_layers)))
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "SPEI * Population"
+  )
+)
+
+p1 + p2
+
+ggsave(
+  path = fig_dir,
+  filename = "spei_pop.png",
+  width = 6.5,
+  height = 4
+)
+```
+
+## Weighted SPEI
+
+```{r}
+df_spei_test <- (
+  rast_spei_weighted
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+    progress = FALSE
+  )
+  %>% merge(
+    adm_pop,
+    by = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+    all.x = TRUE
+  )
+  %>% mutate(
+    date = as.Date(date, format = "%Y-%m-%d"),
+    spei = (result / pop)
+  )
+  %>% select(-result)
+)
+```
+
+```{r}
+sf_spei_test <- (
+  sf_uga
+  %>% select(c("adm1_name", "adm2_name", "adm3_name", "adm4_name"))
+  %>% merge(
+    df_spei_test,
+    by = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+    all.x = TRUE
+  )
+)
+```
+
+```{r}
+#| fig-width: 4
+#| fig-height: 5
+(
+  ggplot()
+  + geom_sf(
+    data = sf_spei_test,
+    mapping = aes(fill = spei),
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5, margin = margin(b = 0)),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 16, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 14),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + labs(
+    title = "Weighted SPEI Index",
+    fill = "SPEI"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "spei_weighted.png",
+  width = 4,
+  height = 5
+)
+```
+
+# Generate SPEI dataset
+
+```{r}
+df_spei <- build_spei(rast_spei, sf_uga, "2000-01-01")
+```
+
+# Generate Population Weighted SPEI dataset
+
+```{r}
+df_weighted_spei <- build_weighted_spei(rast_spei, rast_pop, adm_pop, sf_uga, "2000-01-01")
+```
+
+# Generate Age Population Weighted SPEI dataset
+
+```{r}
+df_age_weighted_spei <- build_weighted_spei(rast_spei, rast_popf_10_19, adm_popf_10_19, sf_uga, "2000-01-01", age_disag = TRUE)
+```
+
+# Save
+
+```{r}
+df_spei %>% write_csv(file.path(proc_data_dir, "spei_by_adm4.csv.csv"))
+```
+
+```{r}
+df_weighted_spei %>% write_csv(file.path(proc_data_dir, "weighted_spei_by_adm4.csv"))
+```
+
+```{r}
+df_age_weighted_spei %>% write_csv(file.path(proc_data_dir, "age_weighted_spei_by_adm4.csv"))
+```

@@ -1,0 +1,493 @@
+---
+title: "UTCI Analysis"
+format: html
+editor: visual
+---
+
+# Environment Setup
+
+```{r setup}
+# Packages
+library(tidyverse)
+library(tidyterra)
+library(sf)
+library(paletteer)
+library(patchwork)
+
+# Path Structure
+root <- rprojroot::has_file("uganda-sauti.Rproj")$make_fix_file()
+geo_data_dir <- root("data/raw/geographies")
+pop_data_dir <- root("data/raw/population")
+rain_data_dir <- root("data/raw/climate")
+proc_data_dir <- root("data/processed/climate/rainfall")
+dir.create(proc_data_dir, showWarnings = FALSE)
+src_dir <- root("src")
+fig_dir <- root("figures")
+```
+
+# Parameters
+
+```{r}
+country_coords <- c(29.55, 35.05, -1.49, 4.4)
+```
+
+# Functions
+
+```{r}
+source(file.path(src_dir, "data_processing.R"))
+```
+
+# Data Import
+
+## Geographies
+
+```{r}
+sf_uga <- (
+  st_read(
+    file.path(
+      geo_data_dir,
+      "uganda_herbert",
+      "uganda_districts.shp"
+    ),
+  )
+  %>% rename_with(tolower)
+  %>% mutate(
+    district = str_to_title(
+      replace_values(
+        district,
+        "KASSNDA" ~ "Kassanda",
+        "NAMUTUNMBA" ~ "Namutumba"
+      )
+    )
+  )
+  %>% select(
+    district
+  )
+  %>% st_transform(4326)
+)
+```
+
+## All Population
+
+```{r}
+rast_pop <- (
+  terra::rast(
+    file.path(pop_data_dir, "uga_pop_2024_CN_1km_R2025A_UA_v1.tif")
+  )
+  %>% rename(
+    pop = global_pop_2024_CN_1km_R2025A_v1
+  )
+)
+```
+
+```{r}
+adm_pop <- (
+  rast_pop
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("district")
+  )
+  %>% rename(
+    pop = result
+  )
+)
+```
+
+## 10-19 Female Population
+
+```{r}
+# Age brackets to consider
+ages <- c(10, 15)
+```
+
+```{r}
+rast_pops <- list()
+for (i in seq_along(ages)) {
+  rast_pops[[i]] <- (
+    terra::rast(
+      file.path(
+        pop_data_dir, 
+        "uga_agesex_structures_2024_CN_1km_R2025A_UA_v1",
+        sprintf("uga_f_%02d_2024_CN_1km_R2025A_UA_v1.tif", ages[[i]])
+      )
+    )
+    %>% rename(
+      pop = sprintf("global_f_%02d_2024_CN_1km_R2025A_v1", ages[[i]])
+    )
+  )
+}
+
+rast_popf_10_19 <- (
+  sum(terra::rast(rast_pops))
+  %>% rename(
+    pop = sum
+  )
+)
+```
+
+```{r}
+adm_popf_10_19 <- (
+  rast_popf_10_19
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("district")
+  )
+  %>% rename(
+    pop = result
+  )
+)
+```
+
+## Rainfall
+
+```{r}
+rast_rain <- terra::rast(
+  file.path(
+    rain_data_dir,
+    "rainfall_2020_2025.nc"
+  )
+)
+n_layers <- terra::nlyr(rast_rain)
+```
+
+# Method Outline
+
+Data obtained using the Climate Data Store API
+
+```{r}
+# For plotting
+xlims <- c(29.55, 35.04)
+ylims <- c(-1.49, 4.25)
+plot_extent <- terra::ext(xlims[1] - 0.5, xlims[2] + 0.5, ylims[1] - 0.5, ylims[2] + 0.5)
+date <- terra::time(rast_rain)[[n_layers]]
+```
+
+```{r}
+rast_rain_i  <- (
+  rast_rain[[paste0("precipitation_amount_", n_layers)]]
+  %>% terra::crop(terra::ext(country_coords))
+)
+```
+
+## Rainfall in country
+
+```{r}
+#| fig-width: 5
+#| fig-height: 4
+(
+  ggplot()
+  + geom_spatraster(
+    data = rast_rain_i,
+    mapping = aes(fill = !!sym(paste0("precipitation_amount_", n_layers)))
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + labs(
+    fill = "Rainfall"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "rain_uga_adm2.png",
+  width = 5,
+  height = 4
+)
+```
+
+## Downsample one time step
+
+```{r}
+rast_rain_fine <- terra::resample(rast_rain_i, rast_pop)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 4
+(
+  ggplot()
+  + geom_spatraster(
+    data = rast_rain_fine,
+    mapping = aes(fill = !!sym(paste0("precipitation_amount_", n_layers)))
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "Rainfall"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "rain_fine_adm2.png",
+  width = 5,
+  height = 4
+)
+```
+
+## Population scaled rainfall
+
+```{r}
+rast_rain_weighted <- rast_rain_fine * rast_pop
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+p1 <- (
+  ggplot()
+  + geom_spatraster(
+    data = rast_pop %>% terra::crop(plot_extent),
+    mapping = aes(fill = pop)
+  )
+  + scale_fill_paletteer_c(
+    "scico::devon",
+    na.value = "transparent",
+    direction = -1
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "Population"
+  )
+)
+
+p2 <- (
+  ggplot()
+  + geom_spatraster(
+    data = rast_rain_weighted %>% terra::crop(plot_extent),
+    mapping = aes(fill = !!sym(paste0("precipitation_amount_", n_layers)))
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "Rainfall * Population"
+  )
+)
+
+p1 + p2
+
+ggsave(
+  path = fig_dir,
+  filename = "rain_pop_adm2.png",
+  width = 6.5,
+  height = 4
+)
+```
+
+## Weighted Rainfall
+
+```{r}
+df_rain_test <- (
+  rast_rain_weighted
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("district"),
+    progress = FALSE
+  )
+  %>% merge(
+    adm_pop,
+    by = c("district"),
+    all.x = TRUE
+  )
+  %>% mutate(
+    date = as.Date(date, format = "%Y-%m-%d"),
+    rainfall = (result / pop)
+  )
+  %>% select(-result)
+)
+```
+
+```{r}
+sf_rain <- (
+  sf_uga
+  %>% select(c("district"))
+  %>% merge(
+    df_rain_test,
+    by = c("district"),
+    all.x = TRUE
+  )
+)
+```
+
+```{r}
+#| fig-width: 4
+#| fig-height: 5
+(
+  ggplot()
+  + geom_sf(
+    data = sf_rain,
+    mapping = aes(fill = rainfall),
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5, margin = margin(b = 0)),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 16, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 14),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + labs(
+    title = "Weighted rainfall",
+    fill = "Rainfall"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "rain_weighted_adm2.png",
+  width = 4,
+  height = 5
+)
+```
+
+# Generate datasets
+
+## Rainfall
+
+```{r}
+df_rain <- build_rainfall(rast_rain, sf_uga)
+```
+
+## Population weighted rainfall
+
+```{r}
+df_weighted_rain <- build_weighted_rainfall(rast_rain, rast_pop, adm_pop, sf_uga)
+```
+
+## Age population weighted rainfall
+
+```{r}
+df_age_weighted_rain <- build_weighted_rainfall(rast_rain, rast_pop, adm_pop, sf_uga, age_disag = TRUE)
+```
+
+# Save
+
+```{r}
+df_rain %>% write_csv(file.path(proc_data_dir, "rainfall_by_adm2.csv"))
+```
+
+```{r}
+df_weighted_rain %>% write_csv(file.path(proc_data_dir, "weighted_rainfall_by_adm2.csv"))
+```
+
+```{r}
+df_age_weighted_rain %>% write_csv(file.path(proc_data_dir, "age_weighted_rainfall_by_adm2.csv"))
+```

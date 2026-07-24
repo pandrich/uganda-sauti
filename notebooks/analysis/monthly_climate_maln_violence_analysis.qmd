@@ -1,0 +1,410 @@
+---
+title: "Monthly Analysis"
+format: html
+editor: visual
+---
+
+# Environment Setup
+
+```{r setup}
+library(tidyverse)
+library(sf)
+library(patchwork)
+library(paletteer)
+library(scales)
+
+# Set random seed
+nb_name <- "Uganda - Monthly analysis of climate impact on malnutrition and violence"
+seed <- sum(sapply(str_split(nb_name, pattern = "", simplify = TRUE), FUN = utf8ToInt))
+
+# Folder structure
+root <- rprojroot::has_file("uganda-sauti.Rproj")$make_fix_file()
+geo_data_dir <- root("data/raw/geographies")
+proc_data_dir <- root("data/processed/combined_data")
+fig_dir <- root("figures")
+dir.create(fig_dir, showWarnings = FALSE)
+
+# Viz settings
+col_palette <- c("#dc7726", "#eebb93", "#ecc046", "#f6e0a3", "#0292b7", "#81c9db", "#97DECE", "#35A29F")
+
+graph_theme <- theme(
+  panel.background = element_blank(),
+  panel.border = element_rect(fill = NA, color = "black"),
+  panel.grid = element_blank(),
+  plot.background = element_blank(),
+  plot.title = element_text(size = 16),
+  axis.title = element_text(size = 15),
+  axis.text = element_text(size = 13),
+  legend.background = element_blank(),
+  legend.title = element_text(size = 15),
+  legend.text = element_text(size = 13),
+  strip.background = element_blank(),
+  strip.text = element_text(size = 15)
+)
+
+```
+
+# Parameters
+
+```{r params}
+west_nile_region <- c(
+  "Arua City",
+  "Koboko",
+  "Yumbe",
+  "Moyo",
+  "Obongi",
+  "Maracha",
+  "Arua",
+  "Adjumani",
+  "Madi Okollo",
+  "Zombo",
+  "Nebbi",
+  "Pakwach",
+  "Terego"
+)
+acholi_region <- c(
+  "Amuru",
+  "Nwoya",
+  "Gulu",
+  "Gulu City",
+  "Omoro",
+  "Lamwo",
+  "Pader",
+  "Kitgum",
+  "Pader",
+  "Agago"
+)
+karamoja_region <- c(
+  "Abim",
+  "Amudat",
+  "Kaabong", 
+  "Karenga",
+  "Kotido", 
+  "Moroto",
+  "Nabilatuk",
+  "Nakapiripirit",
+  "Napak"
+)
+elgon_region <- c(
+  "Bududa",
+  "Bukwo",
+  "Bulambuli",
+  "Butaleja",
+  "Kapchorwa",
+  "Kween",
+  "Manafwa",
+  "Mbale", 
+  "Mbale City",
+  "Namisindwa",
+  "Sironko", 
+  "Tororo"
+)
+teso_region <- c(
+  "Bukedea",
+  "Butebo",
+  "Budaka",
+  "Kibuku",
+  "Pallisa",
+  "Kumi",
+  "Ngora",
+  "Katakwi",
+  "Kapelebyong",
+  "Amuria",
+  "Kalaki",
+  "Soroti",
+  "Soroti City",
+  "Serere",
+  "Kaberamaido"
+)
+lango_region <- c(
+  "Otuke",
+  "Alebtong",
+  "Lira",
+  "Oyam",
+  "Kole",
+  "Dokolo",
+  "Kwania",
+  "Apac",
+  "Amolatar",
+  "Lira City"
+)
+western_region <- c(
+  "Buliisa",
+  "Masindi",
+  "Kiryandongo",
+  "Hoima",
+  "Kikuube",
+  "Kagadi",
+  "Kakumiro",
+  "Kibaale",
+  "Ntoroko",
+  "Kyegegwa",
+  "Kyenjojo",
+  "Kabarole",
+  "Bundibugyo",
+  "Bunyangabu",
+  "Kamwenge",
+  "Kasese",
+  "Kitagwenda",
+  "Fort Portal City",
+  "Hoima City"
+)
+south_wester_region <- c(
+  "Kazo",
+  "Ibanda",
+  "Rubirizi",
+  "Buhweju",
+  "Bushenyi",
+  "Rukungiri",
+  "Sheema", 
+  "Mbarara",
+  "Mbarara City",
+  "Kiruhura",
+  "Mitooma",
+  "Rwampara",
+  "Kanungu",
+  "Ntungamo",
+  "Isingiro",
+  "Rubanda",
+  "Rukiga",
+  "Kisoro",
+  "Kabale"
+)
+central_region <- c(
+  "Nakasongola",
+  "Kyankwanzi",
+  "Nakaseke",
+  "Luwero",
+  "Kayunga",
+  "Kiboga",
+  "Kassanda",
+  "Mubende",
+  "Mityana",
+  "Butambala", 
+  "Kampala", 
+  "Mukono",
+  "Buikwe",
+  "Gomba",
+  "Ssembabule",
+  "Kalungu",
+  "Mpigi",
+  "Wakiso",
+  "Lyantonde",
+  "Bukomansimbi",
+  "Lwengo", 
+  "Masaka",
+  "Masaka City",
+  "Rakai",
+  "Kyotera", 
+  "Kalangala", 
+  "Buvuma"
+)
+east_central_region <- c(
+  "Buyende",
+  "Kamuli",
+  "Kaliro",
+  "Namutumba",
+  "Luuka",
+  "Jinja", 
+  "Jinja City",
+  "Iganga",
+  "Bugweri",
+  "Bugiri",
+  "Mayuge",
+  "Busia",
+  "Namayingo"
+)
+```
+
+# Load Data
+
+## Geometries
+
+```{r}
+sf_uga <- (
+  st_read(
+    file.path(
+      geo_data_dir,
+      "uganda_herbert",
+      "uganda_districts.shp"
+    ),
+  )
+  %>% rename_with(tolower)
+  %>% mutate(
+    district = str_to_title(
+      replace_values(
+        district,
+        "KASSNDA" ~ "Kassanda",
+        "NAMUTUNMBA" ~ "Namutumba"
+      )
+    ),
+    district_area = shape_area / 1000,
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% select(
+    region,
+    district
+  )
+  %>% st_transform(4326)
+)
+```
+
+## Climate, Population, Malnutrition, Violence data
+
+```{r}
+df_distr <- (
+  read_csv(
+    file.path(
+      proc_data_dir,  
+      "clim_maln_viol_pop_distr.csv"
+    
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    !is.na(maln_cases)
+    & !is.na(viol_cases)
+  )
+)
+```
+
+```{r}
+df_reg <- (
+  read_csv(
+    file.path(
+      proc_data_dir, 
+      "clim_maln_viol_pop_reg.csv"
+    
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    !is.na(maln_cases)
+    & !is.na(viol_cases)
+  )
+)
+```
+
+```{r}
+colnames(df_reg)
+```
+
+# Viz
+
+```{r}
+glimpse(df_distr)
+```
+
+```{r}
+df_distr_summ <- (
+  df_distr
+  %>% group_by(region, district)
+  %>% summarise(
+    log_pop = log10(first(pop)),
+    log_pop_dens = log10(first(pop_dens)),
+    prop_under_age = first(prop_under_age),
+    mean_hh_size = first(mean_hh_size),
+    unemp_rate = first(unemp_rate),
+    mean_max_utci_max = mean(max_utci_max, na.rm = TRUE),
+    mean_spei = mean(spei, na.rm = TRUE),
+    mean_rain = mean(max_rain, na.rm = TRUE),
+    maln_cases_per_1000 = mean(maln_cases_per_1000),
+    viol_cases_per_1000 = mean(viol_cases_per_1000),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+```
+
+```{r}
+#| fig-width: 16
+#| fig-height: 12
+
+plots <- list()
+cols <- colnames(df_distr_summ)
+cols <- cols[!(cols %in% c("region", "district", "log_pop", "geometry"))]
+for (i in seq_along(cols)) {
+  plots[[i]] <- (
+    sf_uga
+    %>% merge(
+      df_distr_summ,
+      by = c("region", "district"),
+      all.x = TRUE
+    )
+    %>% ggplot()
+    + geom_sf(
+      mapping = aes(fill = !!sym(cols[i]))
+    )
+    + theme(
+      panel.background = element_blank(),
+      panel.border = element_blank(),
+      panel.grid = element_blank(),
+      plot.background = element_blank(),
+      plot.title = element_text(size = 13, hjust = 0.5),
+      axis.title = element_blank(),
+      axis.text = element_blank(),
+      axis.line = element_blank(),
+      axis.ticks = element_blank(),
+      legend.background = element_blank(),
+      legend.title = element_blank(),
+      legend.text = element_text(size = 11)
+    )
+    # + guides(
+    #   fill = "none"
+    # )
+    + scale_fill_paletteer_c(
+      palette = "grDevices::Rocket",
+      direction = -1,
+    )
+    + labs(
+      title = cols[i]
+    )
+  )
+}
+```
+
+```{r}
+#| fig-width: 15
+#| fig-height: 10
+wrap_plots(plots, nrow = 3, ncol = 3)
+```
+
+
+```{r}
+#| fig-width: 6.5
+#| fig-height: 3
+(
+  df_reg
+  %>% filter(
+    region != "Karamoja"
+  )
+  %>% mutate(
+    maln_cases_per_1000 = lag(maln_cases_per_1000, n = 1)
+  )
+  %>% ggplot(
+    mapping = aes(
+      x = maln_cases_per_1000,
+      y = viol_cases_per_1000,
+      color = region,
+      fill = region
+    )  
+  )
+  + geom_point()
+  + geom_smooth(
+    formula = "y ~ x",
+    method = "lm"
+  )
+  + graph_theme
+)
+```

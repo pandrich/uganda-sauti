@@ -1,0 +1,1234 @@
+---
+title: "Uganda Disaster Analysis"
+format: html
+editor: visual
+---
+
+# Environment Setup
+
+```{r setup}
+library(tidyverse)
+library(readxl)
+library(sf)
+
+# Set random seed
+nb_name <- "Uganda - create climate, malnourishment, and dhis2 violence dataset"
+seed <- sum(sapply(str_split(nb_name, pattern = "", simplify = TRUE), FUN = utf8ToInt))
+
+# Folder structure
+root <- rprojroot::has_file("uganda-sauti.Rproj")$make_fix_file()
+geo_data_dir <- root("data/raw/geographies")
+census_data_dir <- root("data/raw/census")
+clim_data_dir <- root("data/processed/climate")
+dhis_data_dir <- root("data/raw/dhis2")
+proc_data_dir <- root("data/processed")
+src_dir <- root("src")
+```
+
+# Functions
+
+```{r}
+source(file.path(src_dir, "data_processing.R"))
+```
+
+# Parameters
+
+```{r params}
+west_nile_region <- c(
+  "Arua City",
+  "Koboko",
+  "Yumbe",
+  "Moyo",
+  "Obongi",
+  "Maracha",
+  "Arua",
+  "Adjumani",
+  "Madi Okollo",
+  "Zombo",
+  "Nebbi",
+  "Pakwach",
+  "Terego"
+)
+acholi_region <- c(
+  "Amuru",
+  "Nwoya",
+  "Gulu",
+  "Gulu City",
+  "Omoro",
+  "Lamwo",
+  "Pader",
+  "Kitgum",
+  "Pader",
+  "Agago"
+)
+karamoja_region <- c(
+  "Abim",
+  "Amudat",
+  "Kaabong", 
+  "Karenga",
+  "Kotido", 
+  "Moroto",
+  "Nabilatuk",
+  "Nakapiripirit",
+  "Napak"
+)
+elgon_region <- c(
+  "Bududa",
+  "Bukwo",
+  "Bulambuli",
+  "Butaleja",
+  "Kapchorwa",
+  "Kween",
+  "Manafwa",
+  "Mbale", 
+  "Mbale City",
+  "Namisindwa",
+  "Sironko", 
+  "Tororo"
+)
+teso_region <- c(
+  "Bukedea",
+  "Butebo",
+  "Budaka",
+  "Kibuku",
+  "Pallisa",
+  "Kumi",
+  "Ngora",
+  "Katakwi",
+  "Kapelebyong",
+  "Amuria",
+  "Kalaki",
+  "Soroti",
+  "Soroti City",
+  "Serere",
+  "Kaberamaido"
+)
+lango_region <- c(
+  "Otuke",
+  "Alebtong",
+  "Lira",
+  "Oyam",
+  "Kole",
+  "Dokolo",
+  "Kwania",
+  "Apac",
+  "Amolatar",
+  "Lira City"
+)
+western_region <- c(
+  "Buliisa",
+  "Masindi",
+  "Kiryandongo",
+  "Hoima",
+  "Kikuube",
+  "Kagadi",
+  "Kakumiro",
+  "Kibaale",
+  "Ntoroko",
+  "Kyegegwa",
+  "Kyenjojo",
+  "Kabarole",
+  "Bundibugyo",
+  "Bunyangabu",
+  "Kamwenge",
+  "Kasese",
+  "Kitagwenda",
+  "Fort Portal City",
+  "Hoima City"
+)
+south_wester_region <- c(
+  "Kazo",
+  "Ibanda",
+  "Rubirizi",
+  "Buhweju",
+  "Bushenyi",
+  "Rukungiri",
+  "Sheema", 
+  "Mbarara",
+  "Mbarara City",
+  "Kiruhura",
+  "Mitooma",
+  "Rwampara",
+  "Kanungu",
+  "Ntungamo",
+  "Isingiro",
+  "Rubanda",
+  "Rukiga",
+  "Kisoro",
+  "Kabale"
+)
+central_region <- c(
+  "Nakasongola",
+  "Kyankwanzi",
+  "Nakaseke",
+  "Luwero",
+  "Kayunga",
+  "Kiboga",
+  "Kassanda",
+  "Mubende",
+  "Mityana",
+  "Butambala", 
+  "Kampala", 
+  "Mukono",
+  "Buikwe",
+  "Gomba",
+  "Ssembabule",
+  "Kalungu",
+  "Mpigi",
+  "Wakiso",
+  "Lyantonde",
+  "Bukomansimbi",
+  "Lwengo", 
+  "Masaka",
+  "Masaka City",
+  "Rakai",
+  "Kyotera", 
+  "Kalangala", 
+  "Buvuma"
+)
+east_central_region <- c(
+  "Buyende",
+  "Kamuli",
+  "Kaliro",
+  "Namutumba",
+  "Luuka",
+  "Jinja", 
+  "Jinja City",
+  "Iganga",
+  "Bugweri",
+  "Bugiri",
+  "Mayuge",
+  "Busia",
+  "Namayingo"
+)
+```
+
+# Load data
+
+## Geometries
+
+From data sent by Herbert
+
+```{r load_data geom}
+df_uga_distr <- (
+  st_read(
+    file.path(
+      geo_data_dir,
+      "uganda_herbert",
+      "uganda_districts.shp"
+    ),
+  )
+  %>% rename_with(tolower)
+  %>% mutate(
+    district = str_to_title(
+      replace_values(
+        district,
+        "KASSNDA" ~ "Kassanda",
+        "NAMUTUNMBA" ~ "Namutumba"
+      )
+    ),
+    area = shape_area / 1000,
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% as.data.frame()
+  %>% select(
+    region,
+    district,
+    area
+  )
+)
+```
+
+```{r}
+df_uga_reg <- (
+  df_uga_distr
+  %>% group_by(region)
+  %>% summarise(
+    area = sum(area)
+  )
+  %>% ungroup()
+)
+```
+
+
+## Population
+
+Why are the census figures so different from OCHA's?
+
+```{r}
+df_pop <- (
+  read_xlsx(
+    file.path(
+      census_data_dir,
+      "NPHC-2024-Subcounty-Profiles-Excel-Tables-reformat.xlsx"
+    ),
+    sheet = "Population Size"
+  )
+  %>% rename_with(str_to_lower)
+  %>% mutate(
+    across(where(is.character), ~ str_to_title(.))
+  )
+  %>% group_by(district)
+  %>% summarise(
+    pop = sum(total, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% mutate(
+    district = replace_values(
+      district,
+      "Madi-Okollo" ~ "Madi Okollo",
+      "Luweero" ~ "Luwero"
+    ),
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% select(
+    region, 
+    district,
+    pop
+  )
+)
+```
+
+## Population by Age
+
+```{r}
+df_pop_age <- (
+  read_xlsx(
+    file.path(
+      census_data_dir,
+      "NPHC-2024-Subcounty-Profiles-Excel-Tables-reformat.xlsx"
+    ),
+    sheet = "Population by Age"
+  )
+  %>% rename_with(clean_age_column_name)
+  %>% mutate(
+    across(where(is.character), ~ str_to_title(.))
+  )
+  %>% group_by(district)
+  %>% summarise(
+    across(
+      where(is.numeric),
+      ~ sum(., na.rm = TRUE)
+    )
+  )
+  %>% ungroup()
+  %>% mutate(
+    district = replace_values(
+      district,
+      "Madi-Okollo" ~ "Madi Okollo",
+      "Luweero" ~ "Luwero"
+    ),
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% rename(
+    under_age_pop = `0_17`
+  )
+  %>% relocate(region)
+)
+```
+
+## Household size
+
+```{r}
+df_hh <- (
+  read_xlsx(
+    file.path(
+      census_data_dir,
+      "NPHC-2024-Subcounty-Profiles-Excel-Tables-reformat.xlsx"
+    ),
+    sheet = "Household Size"
+  )
+  %>% rename_with(clean_column_name)
+  %>% mutate(
+    across(where(is.character), ~ str_to_title(.))
+  )
+  %>% group_by(district)
+  %>% summarise(
+    hh_pop = sum(household_population, na.rm = TRUE),
+    hh_num = sum(households, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% mutate(
+    mean_hh_size = hh_pop / hh_num,
+    district = replace_values(
+      district,
+      "Madi-Okollo" ~ "Madi Okollo",
+      "Luweero" ~ "Luwero"
+    ),
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% select(
+    region, 
+    district, 
+    mean_hh_size
+  )
+)
+```
+
+## Unemployment rate
+
+```{r}
+df_unemp <- (
+  read_xlsx(
+    file.path(
+      census_data_dir,
+      "NPHC-2024-Subcounty-Profiles-Excel-Tables-reformat.xlsx"
+    ),
+    sheet = "Unemployment Rate"
+  )
+  %>% rename_with(clean_column_name)
+  %>% mutate(
+    number_15 = as.numeric(
+      replace_values(
+        number_15,
+        "-" ~ "0"
+      )
+    )
+  )
+  %>% mutate(
+    across(where(is.character), ~ str_to_title(.))
+  )
+  %>% group_by(district)
+  %>% summarise(
+    unemp_num = sum(number_15, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% mutate(
+    district = replace_values(
+      district,
+      "Madi-Okollo" ~ "Madi Okollo",
+      "Luweero" ~ "Luwero"
+    )
+  )
+  %>% merge(
+    df_pop_age,
+    by = "district",
+    all.x = TRUE
+  )
+  %>% mutate(
+    unemp_rate = unemp_num / `15plus`,
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% select(
+    region,
+    district,
+    unemp_rate
+  )
+)
+```
+
+## Malnutrition
+
+```{r}
+df_maln <- (
+  load_dhis_maln_data(dhis_data_dir, "Nutrition_Data.xlsx")
+  %>% mutate(
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+)
+```
+
+## UTCI
+
+```{r}
+df_utci <- (
+  read_csv(
+    file.path(
+      clim_data_dir,
+      "utci",
+      "utci_max_daily_by_adm2.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% ungroup()
+  %>% mutate(
+    district = replace_values(
+      district,
+      "Kassnda" ~ "Kassanda",
+      "Sembabule" ~ "Ssembabule",
+      "Namutunmba" ~ "Namutumba"
+    ),
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% select(
+    region,
+    district,
+    date,
+    utci_max
+  )
+)
+```
+
+## SPEI
+
+```{r}
+df_spei <- (
+  read_csv(
+    file.path(
+      clim_data_dir,
+      "spei",
+      "spei_by_adm2.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% mutate(
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1),
+    district = case_when(
+      district == "Kassnda" ~ "Kassanda",
+      district == "Sembabule" ~ "Ssembabule",
+      district == "Namutunmba" ~ "Namutumba",
+      .default = district
+    ),
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% relocate(region)
+)
+```
+
+## Rainfall
+
+```{r}
+df_rain <- (
+  read_csv(
+    file.path(
+      clim_data_dir,
+      "rainfall",
+      "rainfall_by_adm2.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% mutate(
+    district = case_when(
+      district == "Kassnda" ~ "Kassanda",
+      district == "Sembabule" ~ "Ssembabule",
+      district == "Namutunmba" ~ "Namutumba",
+      .default = district
+    ),
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+      # .default = "Other regions"
+    )
+  )
+  %>% relocate(region)
+)
+```
+
+## Violence
+
+```{r}
+df_viol <- (
+  load_dhis_viol_data(dhis_data_dir, "DHIS2_GBV_Data.xlsx")
+  %>% mutate(
+    region = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% relocate(region)
+)
+```
+
+# Data processing
+
+## Population
+
+```{r}
+df_pop_reg <- (
+  df_pop
+  %>% group_by(region)
+  %>% summarise(
+    pop = sum(pop, na.rm = TRUE)
+  )
+)
+```
+
+## Population by age
+
+```{r}
+df_pop_age_reg <- (
+  df_pop_age
+  %>% group_by(region)
+  %>% summarise(
+    across(
+      -district,
+      ~ sum(., na.rm = TRUE)
+    )
+  )
+  %>% ungroup()
+)
+```
+
+## Household size
+
+```{r}
+df_hh_reg <- (
+  df_hh
+  %>% group_by(region)
+  %>% summarise(
+    mean_hh_size = mean(mean_hh_size, na.rm = TRUE)
+  )
+  %>% ungroup()
+)
+```
+
+## Unemployment rate
+
+```{r}
+df_unemp_reg <- (
+  df_unemp
+  %>% group_by(region)
+  %>% summarise(
+    mean_unemp_rate = mean(unemp_rate, na.rm = TRUE)
+  )
+  %>% ungroup()
+)
+```
+
+## Malnutrition
+
+```{r}
+df_maln_distr <- (
+  df_maln
+  %>% filter(
+    variable != "Clients with SAM admitted into treatment - Died during treatment",
+    # date < "2025-01-01"
+  )
+  %>% group_by(
+    region,
+    district,
+    date
+  )
+  %>% summarise(
+    maln_cases = sum(cases, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+```{r}
+df_maln_reg <- (
+  df_maln
+  %>% filter(
+    variable != "Clients with SAM admitted into treatment - Died during treatment",
+    # date < "2025-01-01"
+  )
+  %>% group_by(
+    region,
+    date
+  )
+  %>% summarise(
+    maln_cases = sum(cases, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+```{r}
+#| fig-width: 5
+#| fig_height: 2.5
+(
+  df_maln_reg 
+  %>% ggplot(
+    mapping = aes(
+      x = date,
+      y = maln_cases / 1000,
+      color = region
+    )
+  )
+  + geom_line()
+  + theme_classic()
+)
+```
+
+## Violence
+
+```{r}
+df_viol_distr <- (
+  df_viol
+  %>% filter(
+    variable == "Injuries due to Gender based violence",
+    sex == "Female"
+  )
+  %>% group_by( # combine all age brackets
+    region,
+    district,
+    date
+  )
+  %>% summarise(
+    viol_cases = sum(cases, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+```{r}
+df_viol_reg <- (
+  df_viol
+  %>% filter(
+    variable == "Injuries due to Gender based violence",
+    sex == "Female"
+  )
+  %>% group_by(
+    region, 
+    date
+  )
+  %>% summarise(
+    viol_cases = sum(cases, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+## UTCI
+
+```{r}
+df_utci_daily_anom <- (
+  df_utci
+  %>% group_by(district, region)
+  %>% mutate(
+    p85_utci_max_hist = quantile(utci_max, p = 0.85, na.rm = TRUE),
+    p90_utci_max_hist = quantile(utci_max, p = 0.90, na.rm = TRUE),
+    p95_utci_max_hist = quantile(utci_max, p = 0.95, na.rm = TRUE),
+  )
+  %>% ungroup()
+  %>% group_by(district, region, month(date))
+  %>% mutate(
+    p85_utci_max_month = quantile(utci_max, p = 0.85, na.rm = TRUE),
+    p90_utci_max_month = quantile(utci_max, p = 0.90, na.rm = TRUE),
+    p95_utci_max_month = quantile(utci_max, p = 0.95, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% mutate(
+    utci_anom_36 = as.numeric(utci_max > 36),
+    utci_anom_p85_hist = as.numeric(utci_max > p85_utci_max_hist),
+    utci_anom_p90_hist = as.numeric(utci_max > p90_utci_max_hist),
+    utci_anom_p95_hist = as.numeric(utci_max > p95_utci_max_hist),
+    utci_anom_p85_month = as.numeric(utci_max > p85_utci_max_month),
+    utci_anom_p90_month = as.numeric(utci_max > p90_utci_max_month),
+    utci_anom_p95_month = as.numeric(utci_max > p95_utci_max_month)
+  )
+)
+```
+
+```{r}
+df_utci_monthly_anom_distr <- (
+  df_utci_daily_anom
+  %>% group_by(
+    region,
+    district,
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% summarise(
+    max_utci_max = max(utci_max, na.rm = TRUE),
+    min_utci_max = min(utci_max, na.rm = TRUE),
+    mean_utci_max = mean(utci_max, na.rm = TRUE),
+    median_utci_max = median(utci_max, na.rm = TRUE),
+    num_utci_anom_36 = sum(utci_anom_36, na.rm = TRUE),
+    num_utci_anom_p85_hist = sum(utci_anom_p85_hist, na.rm = TRUE),
+    num_utci_anom_p90_hist = sum(utci_anom_p90_hist, na.rm = TRUE),
+    num_utci_anom_p95_hist = sum(utci_anom_p95_hist, na.rm = TRUE),
+    num_utci_anom_p85_month = sum(utci_anom_p85_month, na.rm = TRUE),
+    num_utci_anom_p90_month = sum(utci_anom_p90_month, na.rm = TRUE),
+    num_utci_anom_p95_month = sum(utci_anom_p95_month, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+```
+
+```{r}
+df_utci_monthly_anom_reg <- (
+  df_utci_monthly_anom_distr
+  %>% group_by(region, date)
+  %>% summarise(
+    max_utci_max = max(max_utci_max, na.rm = TRUE),
+    min_utci_max = min(max_utci_max, na.rm = TRUE),
+    mean_utci_max = mean(max_utci_max, na.rm = TRUE),
+    median_utci_max = median(max_utci_max, na.rm = TRUE),
+    num_utci_anom_36 = mean(num_utci_anom_36, na.rm = TRUE),
+    num_utci_anom_p85_hist = max(num_utci_anom_p85_hist, na.rm = TRUE),
+    num_utci_anom_p90_hist = max(num_utci_anom_p90_hist, na.rm = TRUE),
+    num_utci_anom_p95_hist = max(num_utci_anom_p95_hist, na.rm = TRUE),
+    num_utci_anom_p85_month = max(num_utci_anom_p85_month, na.rm = TRUE),
+    num_utci_anom_p90_month = max(num_utci_anom_p90_month, na.rm = TRUE),
+    num_utci_anom_p95_month = max(num_utci_anom_p95_month, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+```
+
+## SPEI
+
+```{r}
+df_spei_monthly_anom_distr <- (
+  df_spei
+  %>% group_by(district, region)
+  %>% mutate(
+    p05_spei_hist = quantile(spei, p = 0.05, na.rm = TRUE),
+    p10_spei_hist = quantile(spei, p = 0.1, na.rm = TRUE),
+    p15_spei_hist = quantile(spei, p = 0.15, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% group_by(district, region, month(date))
+  %>% mutate(
+    p05_spei_month = quantile(spei, p = 0.05, na.rm = TRUE),
+    p10_spei_month = quantile(spei, p = 0.1, na.rm = TRUE),
+    p15_spei_month = quantile(spei, p = 0.15, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% mutate(
+    spei_anom_m1 = as.numeric(spei < -1),
+    spei_anom_p05_hist = as.numeric(spei < p05_spei_hist),
+    spei_anom_p10_hist = as.numeric(spei < p10_spei_hist),
+    spei_anom_p15_hist = as.numeric(spei < p15_spei_hist),
+    spei_anom_p05_month = as.numeric(spei < p05_spei_month),
+    spei_anom_p10_month = as.numeric(spei < p10_spei_month),
+    spei_anom_p15_month = as.numeric(spei < p15_spei_month)
+  )
+  %>% select(
+    region,
+    district,
+    date,
+    spei,
+    spei_anom_m1,
+    spei_anom_p05_hist,
+    spei_anom_p10_hist,
+    spei_anom_p15_hist,
+    spei_anom_p05_month,
+    spei_anom_p10_month,
+    spei_anom_p15_month
+  )
+)
+```
+
+```{r}
+df_spei_monthly_anom_reg <- (
+  df_spei_monthly_anom_distr
+  %>% group_by(region, date)
+  %>% summarise(
+    max_spei = max(spei, na.rm = TRUE),
+    min_spei = min(spei, na.rm = TRUE),
+    mean_spei = mean(spei, na.rm = TRUE),
+    median_spei = median(spei, na.rm = TRUE),
+    spei_anom_m1 = as.numeric(sum(spei_anom_m1, na.rm = TRUE) > 0),
+    spei_anom_p05_hist = as.numeric(sum(spei_anom_p05_hist, na.rm = TRUE) > 0),
+    spei_anom_p10_hist = as.numeric(sum(spei_anom_p10_hist, na.rm = TRUE) > 0),
+    spei_anom_p15_hist = as.numeric(sum(spei_anom_p15_hist, na.rm = TRUE) > 0),
+    spei_anom_p05_month = as.numeric(sum(spei_anom_p05_month, na.rm = TRUE) > 0),
+    spei_anom_p10_month = as.numeric(sum(spei_anom_p10_month, na.rm = TRUE) > 0),
+    spei_anom_p15_month = as.numeric(sum(spei_anom_p15_month, na.rm = TRUE) > 0),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+```
+
+## Rainfall
+
+```{r}
+df_rain_daily_anom <- (
+  df_rain
+  %>% group_by(district, region)
+  %>% mutate(
+    p05_rain_hist = quantile(rainfall, p = 0.05, na.rm = TRUE),
+    p10_rain_hist = quantile(rainfall, p = 0.1, na.rm = TRUE),
+    p15_rain_hist = quantile(rainfall, p = 0.15, na.rm = TRUE),
+    p85_rain_hist = quantile(rainfall, p = 0.85, na.rm = TRUE),
+    p90_rain_hist = quantile(rainfall, p = 0.9, na.rm = TRUE),
+    p95_rain_hist = quantile(rainfall, p = 0.95, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% group_by(district, region, month(date))
+  %>% mutate(
+    p05_rain_month = quantile(rainfall, p = 0.05, na.rm = TRUE),
+    p10_rain_month = quantile(rainfall, p = 0.1, na.rm = TRUE),
+    p15_rain_month = quantile(rainfall, p = 0.15, na.rm = TRUE),
+    p85_rain_month = quantile(rainfall, p = 0.85, na.rm = TRUE),
+    p90_rain_month = quantile(rainfall, p = 0.9, na.rm = TRUE),
+    p95_rain_month = quantile(rainfall, p = 0.95, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% mutate(
+    rain_anom_p05_hist = as.numeric(rainfall < p05_rain_hist),
+    rain_anom_p10_hist = as.numeric(rainfall < p10_rain_hist),
+    rain_anom_p15_hist = as.numeric(rainfall < p15_rain_hist),
+    rain_anom_p85_hist = as.numeric(rainfall > p85_rain_hist),
+    rain_anom_p90_hist = as.numeric(rainfall > p90_rain_hist),
+    rain_anom_p95_hist = as.numeric(rainfall > p95_rain_hist),
+    rain_anom_p05_month = as.numeric(rainfall < p05_rain_month),
+    rain_anom_p10_month = as.numeric(rainfall < p10_rain_month),
+    rain_anom_p15_month = as.numeric(rainfall < p15_rain_month),
+    rain_anom_p85_month = as.numeric(rainfall > p85_rain_month),
+    rain_anom_p90_month = as.numeric(rainfall > p90_rain_month),
+    rain_anom_p95_month = as.numeric(rainfall > p95_rain_month)
+  )
+)
+```
+
+```{r}
+df_rain_monthly_anom_distr <- (
+  df_rain_daily_anom
+  %>% group_by(
+    region,
+    district,
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% summarise(
+    tot_rain = sum(rainfall, na.rm = TRUE),
+    max_rain = max(rainfall, na.rm = TRUE),
+    mean_rain = mean(rainfall, na.rm = TRUE),
+    median_rain = median(rainfall, na.rm = TRUE),
+    num_rain_anom_p05_hist = sum(rain_anom_p05_hist, na.rm = TRUE),
+    num_rain_anom_p10_hist = sum(rain_anom_p10_hist, na.rm = TRUE),
+    num_rain_anom_p15_hist = sum(rain_anom_p15_hist, na.rm = TRUE),
+    num_rain_anom_p85_hist = sum(rain_anom_p85_hist, na.rm = TRUE),
+    num_rain_anom_p90_hist = sum(rain_anom_p90_hist, na.rm = TRUE),
+    num_rain_anom_p95_hist = sum(rain_anom_p95_hist, na.rm = TRUE),
+    num_rain_anom_p05_month = sum(rain_anom_p05_month, na.rm = TRUE),
+    num_rain_anom_p10_month = sum(rain_anom_p10_month, na.rm = TRUE),
+    num_rain_anom_p15_month = sum(rain_anom_p15_month, na.rm = TRUE),
+    num_rain_anom_p85_month = sum(rain_anom_p85_month, na.rm = TRUE),
+    num_rain_anom_p90_month = sum(rain_anom_p90_month, na.rm = TRUE),
+    num_rain_anom_p95_month = sum(rain_anom_p95_month, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+  %>% relocate(region)
+)
+```
+
+```{r}
+df_rain_monthly_anom_reg <- (
+  df_rain_monthly_anom_distr
+  %>% group_by(region, date)
+  %>% summarise(
+    tot_rain = sum(tot_rain, na.rm = TRUE),
+    max_rain= max(max_rain, na.rm = TRUE),
+    mean_rain = mean(tot_rain, na.rm = TRUE),
+    num_rain_anom_p05_hist = mean(num_rain_anom_p05_hist, na.rm = TRUE),
+    num_rain_anom_p10_hist = mean(num_rain_anom_p10_hist, na.rm = TRUE),
+    num_rain_anom_p15_hist = mean(num_rain_anom_p15_hist, na.rm = TRUE),
+    num_rain_anom_p85_hist = mean(num_rain_anom_p85_hist, na.rm = TRUE),
+    num_rain_anom_p90_hist = mean(num_rain_anom_p90_hist, na.rm = TRUE),
+    num_rain_anom_p95_hist = mean(num_rain_anom_p95_hist, na.rm = TRUE),
+    num_rain_anom_p05_month = mean(num_rain_anom_p05_month, na.rm = TRUE),
+    num_rain_anom_p10_month = mean(num_rain_anom_p10_month, na.rm = TRUE),
+    num_rain_anom_p15_month = mean(num_rain_anom_p15_month, na.rm = TRUE),
+    num_rain_anom_p85_month = mean(num_rain_anom_p85_month, na.rm = TRUE),
+    num_rain_anom_p90_month = mean(num_rain_anom_p90_month, na.rm = TRUE),
+    num_rain_anom_p95_month = mean(num_rain_anom_p95_month, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+```
+
+# Combine all data
+
+## District level
+
+```{r}
+df_final_distr <- (
+  df_utci_monthly_anom_distr
+  %>% merge(
+    df_spei_monthly_anom_distr,
+    by = c("region", "district", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_rain_monthly_anom_distr,
+    by = c("region", "district", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_pop,
+    by = c("region", "district"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_uga_distr,
+    by = c("region", "district"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_maln_distr,
+    by = c("region", "district", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_viol_distr,
+    by = c("region", "district", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_pop_age %>% select(region, district, under_age_pop),
+    by = c("region", "district"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_hh,
+    by = c("region", "district"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_unemp,
+    by = c("region", "district"),
+    all.x = TRUE
+  )
+  %>% mutate(
+    pop_dens = pop / area,
+    maln_cases_per_1000 = maln_cases / pop,
+    viol_cases_per_1000 = viol_cases / pop,
+    prop_under_age = under_age_pop / pop
+  )
+  %>% select(-c(area, under_age_pop))
+)
+```
+
+```{r}
+colSums(is.na(df_final_distr))
+```
+
+```{r}
+(
+  df_final_distr
+  %>% filter(
+    is.na(maln_cases) & !is.na(viol_cases)
+  )
+)
+```
+
+```{r}
+(
+  df_final_distr
+  %>% filter(is.na(spei_anom_m1))
+)
+```
+
+## Region level
+
+```{r}
+df_final_reg <- (
+  df_utci_monthly_anom_reg
+  %>% merge(
+    df_spei_monthly_anom_reg,
+    by = c("region", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_rain_monthly_anom_reg,
+    by = c("region", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_pop_reg,
+    by = c("region"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_uga_reg,
+    by = c("region"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_maln_reg,
+    by = c("region", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_viol_reg,
+    by = c("region", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_pop_age_reg %>% select(region, under_age_pop),
+    by = c("region"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_hh_reg,
+    by = c("region"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_unemp_reg,
+    by = c("region"),
+    all.x = TRUE
+  )
+  %>% mutate(
+    pop_dens = pop / area,
+    maln_cases_per_1000 = maln_cases / pop,
+    viol_cases_per_1000 = viol_cases / pop,
+    prop_under_age = under_age_pop / pop
+  )
+  %>% select(-c(area, under_age_pop))
+)
+```
+
+```{r}
+colSums(is.na(df_final_reg))
+```
+
+```{r}
+(
+  df_final_reg
+  %>% filter(
+    is.na(maln_cases) & !is.na(viol_cases)
+  )
+)
+```
+
+```{r}
+(
+  df_final_reg
+  %>% filter(is.na(spei_anom_m1))
+)
+```
+
+# Save
+
+## Daily Climate
+
+```{r}
+(
+  write_csv(
+    df_utci_daily_anom,
+    file.path(
+      proc_data_dir, 
+      "climate", 
+      "utci",
+      "utci_daily_anom.csv"
+    )
+  )
+)
+```
+
+```{r}
+(
+  write_csv(
+    df_rain_daily_anom,
+    file.path(
+      proc_data_dir, 
+      "climate", 
+      "rainfall",
+      "rain_daily_anom.csv"
+    )
+  )
+)
+```
+
+## Combined
+
+```{r}
+df_final_distr %>% write_csv(file.path(proc_data_dir, "combined_data", "clim_maln_viol_pop_distr.csv"))
+```
+
+```{r}
+df_final_reg %>% write_csv(file.path(proc_data_dir, "combined_data", "clim_maln_viol_pop_reg.csv"))
+```

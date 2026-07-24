@@ -1,0 +1,1028 @@
+---
+title: "Call Centre Data Exploration"
+format: html
+editor: visual
+---
+
+# Notes
+
+-   All datasets from 2014 to 2022 only have the date when the call was registered but not the date of the event
+-   The dataset for 2015 has a different date format
+-   Even in the most recent datasets, the date of the incident is missign in 45% of the cases
+-   How can we interpret incident dates that occurred several years before the created date? Some dates are even in the future
+
+# Environment Setup
+
+```{r setup}
+library(tidyverse)
+library(sf)
+library(readxl)
+library(patchwork)
+library(paletteer)
+library(ggtext)
+library(scales)
+
+# Set random seed
+nb_name <- "Uganda - Exploration of SAUTI call centre data"
+seed <- sum(sapply(str_split(nb_name, pattern = "", simplify = TRUE), FUN = utf8ToInt))
+
+# Folder structure
+root <- rprojroot::has_file("uganda-sauti.Rproj")$make_fix_file()
+raw_data_dir <- root("data/raw")
+proc_data_dir <- root("data/processed/sauti")
+dir.create(proc_data_dir, showWarnings = FALSE)
+fig_dir <- root("figures")
+dir.create(fig_dir, showWarnings = FALSE)
+src_dir <- root("src")
+dir.create(src_dir, showWarnings = FALSE)
+
+# Viz settings
+col_palette <- c("#dc7726", "#eebb93", "#ecc046", "#f6e0a3", "#0292b7", "#81c9db", "#97DECE", "#35A29F")
+```
+
+# Functions
+
+```{r}
+clean_col_name <- function(col) {
+  col <- str_to_lower(col)
+  col <- gsub(" ", "_", col)
+  col <- str_trim(col)
+  col <- gsub("[^A-z0-9]", "", col)
+  col
+}
+
+clean_variable <- function(r) {
+  r <- str_to_title(r)
+  r <- gsub("[^A-z0-9 ]", "", r)
+  r <- str_trim(r)
+  r
+}
+```
+
+# Parameters
+
+```{r params}
+west_nile_region <- c(
+  "Arua City",
+  "Koboko",
+  "Yumbe",
+  "Moyo",
+  "Obongi",
+  "Maracha",
+  "Arua",
+  "Adjumani",
+  "Madi Okollo",
+  "Zombo",
+  "Nebbi",
+  "Pakwach",
+  "Terego"
+)
+acholi_region <- c(
+  "Amuru",
+  "Nwoya",
+  "Gulu",
+  "Gulu City",
+  "Omoro",
+  "Lamwo",
+  "Pader",
+  "Kitgum",
+  "Pader",
+  "Agago"
+)
+karamoja_region <- c(
+  "Abim",
+  "Amudat",
+  "Kaabong", 
+  "Karenga",
+  "Kotido", 
+  "Moroto",
+  "Nabilatuk",
+  "Nakapiripirit",
+  "Napak"
+)
+elgon_region <- c(
+  "Bududa",
+  "Bukwo",
+  "Bulambuli",
+  "Butaleja",
+  "Kapchorwa",
+  "Kween",
+  "Manafwa",
+  "Mbale", 
+  "Mbale City",
+  "Namisindwa",
+  "Sironko", 
+  "Tororo"
+)
+teso_region <- c(
+  "Bukedea",
+  "Butebo",
+  "Budaka",
+  "Kibuku",
+  "Pallisa",
+  "Kumi",
+  "Ngora",
+  "Katakwi",
+  "Kapelebyong",
+  "Amuria",
+  "Kalaki",
+  "Soroti",
+  "Soroti City",
+  "Serere",
+  "Kaberamaido"
+)
+lango_region <- c(
+  "Otuke",
+  "Alebtong",
+  "Lira",
+  "Oyam",
+  "Kole",
+  "Dokolo",
+  "Kwania",
+  "Apac",
+  "Amolatar",
+  "Lira City"
+)
+western_region <- c(
+  "Buliisa",
+  "Masindi",
+  "Kiryandongo",
+  "Hoima",
+  "Kikuube",
+  "Kagadi",
+  "Kakumiro",
+  "Kibaale",
+  "Ntoroko",
+  "Kyegegwa",
+  "Kyenjojo",
+  "Kabarole",
+  "Bundibugyo",
+  "Bunyangabu",
+  "Kamwenge",
+  "Kasese",
+  "Kitagwenda",
+  "Fort Portal City",
+  "Hoima City"
+)
+south_wester_region <- c(
+  "Kazo",
+  "Ibanda",
+  "Rubirizi",
+  "Buhweju",
+  "Bushenyi",
+  "Rukungiri",
+  "Sheema", 
+  "Mbarara",
+  "Mbarara City",
+  "Kiruhura",
+  "Mitooma",
+  "Rwampara",
+  "Kanungu",
+  "Ntungamo",
+  "Isingiro",
+  "Rubanda",
+  "Rukiga",
+  "Kisoro",
+  "Kabale"
+)
+central_region <- c(
+  "Nakasongola",
+  "Kyankwanzi",
+  "Nakaseke",
+  "Luwero",
+  "Kayunga",
+  "Kiboga",
+  "Kassanda",
+  "Mubende",
+  "Mityana",
+  "Butambala", 
+  "Kampala", 
+  "Mukono",
+  "Buikwe",
+  "Gomba",
+  "Ssembabule",
+  "Kalungu",
+  "Mpigi",
+  "Wakiso",
+  "Lyantonde",
+  "Bukomansimbi",
+  "Lwengo", 
+  "Masaka",
+  "Masaka City",
+  "Rakai",
+  "Kyotera", 
+  "Kalangala", 
+  "Buvuma"
+)
+east_central_region <- c(
+  "Buyende",
+  "Kamuli",
+  "Kaliro",
+  "Namutumba",
+  "Luuka",
+  "Jinja", 
+  "Jinja City",
+  "Iganga",
+  "Bugweri",
+  "Bugiri",
+  "Mayuge",
+  "Busia",
+  "Namayingo"
+)
+```
+
+# Load Data
+
+## Geometries
+
+```{r}
+sf_uga <- (
+  st_read(
+    file.path(
+      raw_data_dir,
+      "geographies",
+      "uganda_herbert",
+      "uganda_districts.shp"
+    ),
+  )
+  %>% rename_with(tolower)
+  %>% mutate(
+    district = str_to_title(
+      replace_values(
+        district,
+        "KASSNDA" ~ "Kassanda",
+        "NAMUTUNMBA" ~ "Namutumba"
+      )
+    ),
+    district_area = shape_area / 1000,
+    subregion = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% select(
+    subregion,
+    district
+  )
+  %>% st_transform(4326)
+)
+```
+
+From: https://data.humdata.org/dataset/cod-ab-uga
+
+```{r}
+# sf_uga <- (
+#   st_read(
+#     dsn = file.path(
+#       raw_data_dir,
+#       "geographies",
+#       "uga_admin_boundaries",
+#       "uga_admin4.geojson"
+#     )
+#   )
+#   %>% select(
+#     region = adm1_name,
+#     district = adm2_name,
+#     country = adm3_name,
+#     subcounty = adm4_name,
+#     lon = center_lon,
+#     lat = center_lat
+#   )
+# )
+```
+
+## Population
+
+Why are the census figures so different from OCHA's?
+
+```{r}
+df_pop <- (
+  read_xlsx(
+    file.path(
+      raw_data_dir,
+      "census",
+      "NPHC-2024-Subcounty-Profiles-Excel-Tables-reformat.xlsx"
+    ),
+    sheet = "Population Size"
+  )
+  %>% rename_with(str_to_lower)
+  %>% mutate(
+    across(where(is.character), ~ str_to_title(.))
+  )
+  %>% group_by(district, county, subcounty)
+  %>% summarise(
+    pop = sum(total, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+  %>% mutate(
+    district = replace_values(
+      district,
+      "Madi-Okollo" ~ "Madi Okollo",
+      "Luweero" ~ "Luwero"
+    ),
+    subregion = case_when(
+      district %in% acholi_region ~ "Acholi",
+      district %in% central_region ~ "Central",
+      district %in% east_central_region ~ "East Central",
+      district %in% elgon_region ~ "Elgon",
+      district %in% karamoja_region ~ "Karamoja",
+      district %in% lango_region ~ "Lango",
+      district %in% south_wester_region ~ "South Western",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      district %in% western_region ~ "Western",
+    )
+  )
+  %>% select(
+    subregion,
+    district,
+    county,
+    subcounty,
+    pop
+  )
+)
+```
+
+```{r}
+df_pop_county <- (
+  df_pop
+  %>% group_by(county)
+  %>% summarise(
+    pop = sum(pop, na.rm = TRUE)
+  )
+)
+```
+
+```{r}
+df_pop_distr <- (
+  df_pop
+  %>% group_by(district)
+  %>% summarise(
+    pop = sum(pop, na.rm = TRUE)
+  )
+)
+```
+
+```{r}
+df_pop_reg <- (
+  df_pop
+  %>% group_by(subregion)
+  %>% summarise(
+    pop = sum(pop, na.rm = TRUE)
+  )
+)
+```
+
+## Call centre data
+
+### All files
+
+```{r}
+cc_files <- list.files(file.path(raw_data_dir, "sauti"), full.names = TRUE)
+cc_dfs <- list()
+for (i in 1:length(cc_files)) {
+  cc_dfs[[i]] <- (
+    read_xlsx(
+      path = cc_files[[i]],
+      sheet = "Sheet1"
+    )
+    %>% rename_with(clean_col_name)
+  )
+}
+```
+
+### 2022-2025
+
+```{r}
+common_cols <- Reduce(
+  intersect, 
+  list(
+    colnames(cc_dfs[[9]]), 
+    colnames(cc_dfs[[10]]), 
+    colnames(cc_dfs[[11]]), 
+    colnames(cc_dfs[[12]])
+  )
+)
+df_cc_2022_2025 <- (
+  cc_dfs[[9]]
+  %>% select(
+    all_of(common_cols)
+  )
+  %>% bind_rows(
+    cc_dfs[[10]]  %>% select(all_of(common_cols))
+  )
+  %>% bind_rows(
+    cc_dfs[[11]]  %>% select(all_of(common_cols))
+  )
+  %>% bind_rows(
+    cc_dfs[[12]]  %>% select(all_of(common_cols))
+  )
+  %>% filter(
+    !is.na(created_on)
+  )
+  %>% mutate(
+    reporter_age = as.numeric(reporter_age),
+    client_age = as.numeric(client_age),
+    perp_age = as.numeric(perp_age),
+    created_on = as.Date(created_on, format = "%d %B %Y"),
+    date_of_incident = as.Date(date_of_incident, format = "%d %B %Y"),
+    date_imputed = if_else(
+      is.na(date_of_incident),
+      created_on - days(1),
+      date_of_incident
+    ),
+    report_relationship_to_client = case_when(
+      str_detect(report_relationship_to_client, "Not a Friend") ~ "Peer, not a friend",
+      str_detect(report_relationship_to_client, "Not related") ~ "Other, not related",
+      .default = report_relationship_to_client
+    ),
+    perp_relationship_with_client = case_when(
+      str_detect(perp_relationship_with_client, "Not a Friend") ~ "Peer, not a friend",
+      str_detect(perp_relationship_with_client, "Not related") ~ "Other, not related",
+      str_detect(perp_relationship_with_client, "Househelp") ~ "Househelp",
+      .default = perp_relationship_with_client
+    ),
+    gbv_related = case_when(
+      gbv_related == "Yes" ~ 1,
+      gbv_related == "No" ~ 0,
+      .default = NA
+    ),
+    client_disabled = case_when(
+      client_isdisability == "Yes" ~ 1,
+      client_isdisability == "No" ~ 0,
+      .default = NA
+    ),
+    client_in_school = case_when(
+      client_in_school == "Yes" ~ 1,
+      client_in_school == "No" ~ 0,
+      .default = NA
+    ),
+    perp_shares_home = case_when(
+      perp_shares_home == "Yes" ~ 1,
+      perp_shares_home == "Sometimes" ~ 0.5,
+      perp_shares_home == "No" ~ 0,
+      .default = NA
+    ),
+    refered_for_special_services = case_when(
+      refered_for_special_services == "Yes" ~ 1,
+      refered_for_special_services == "No" ~ 0,
+      .default = NA
+    )
+  )
+  %>% rowwise()
+  %>% mutate(
+    across(where(is.character), ~ clean_variable(.)),
+    across(
+      where(is.character),
+      (
+        ~ if (is.na(.)) {
+         NA
+       } else if (str_detect(., "unknown") | str_detect(., "unkown")) {
+         NA
+       } else {
+         .
+       }
+      )
+    ),
+    client_subregion = case_when(
+      client_district %in% acholi_region ~ "Acholi",
+      client_district %in% central_region ~ "Central",
+      client_district %in% east_central_region ~ "East Central",
+      client_district %in% elgon_region ~ "Elgon",
+      client_district %in% karamoja_region ~ "Karamoja",
+      client_district %in% lango_region ~ "Lango",
+      client_district %in% south_wester_region ~ "South Western",
+      client_district %in% teso_region ~ "Teso",
+      client_district %in% west_nile_region ~ "West Nile",
+      client_district %in% western_region ~ "Western",
+    ),
+    perp_subregion = case_when(
+      perp_district %in% acholi_region ~ "Acholi",
+      perp_district %in% central_region ~ "Central",
+      perp_district %in% east_central_region ~ "East Central",
+      perp_district %in% elgon_region ~ "Elgon",
+      perp_district %in% karamoja_region ~ "Karamoja",
+      perp_district %in% lango_region ~ "Lango",
+      perp_district %in% south_wester_region ~ "South Western",
+      perp_district %in% teso_region ~ "Teso",
+      perp_district %in% west_nile_region ~ "West Nile",
+      perp_district %in% western_region ~ "Western",
+    ),
+  )
+  %>% ungroup()
+  %>% filter(
+    # !is.na(date_of_incident),
+    # year(date_imputed) >= 2020,
+    # year(date_imputed) <= 2025
+  )
+  %>% select(
+    created_on,
+    date_of_incident,
+    date_imputed,
+    category = sub_category_1,
+    gbv_related,
+    client_age,
+    client_gender,
+    client_region,
+    client_subregion,
+    client_district,
+    client_county,
+    client_subcounty,
+    client_parish,
+    client_village,
+    client_disabled,
+    client_disability,
+    client_in_school,
+    client_school_type,
+    client_school_level,
+    client_school_attendance,
+    client_marital_status,
+    client_number_of_adults_in_household,
+    perp_age,
+    perp_gender,
+    perp_region,
+    perp_subregion,
+    perp_district,
+    perp_county,
+    perp_subcounty,
+    perp_parish,
+    perp_village,
+    perp_relationship_with_client,
+    perp_shares_home,
+    perp_marital_status,
+    perp_profession
+  )
+)
+```
+
+```{r}
+colMeans(is.na(df_cc_2022_2025))
+```
+
+```{r}
+(
+  df_cc_2022_2025
+  %>% filter(is.na(created_on))
+)
+```
+
+```{r}
+table(
+  df_cc_2022_2025
+  %>% mutate(
+    diff_days = as.numeric(created_on - date_of_incident)
+  )
+  %>% pull(diff_days)
+  # %>% select(created_on, date_of_incident, diff_days)
+  # %>% summarise(
+  #   mean_diff_days = mean(diff_days, na.rm = TRUE),
+  #   median_diff_days = median(diff_days, na.rm = TRUE),
+  #   max_diff_days = max(diff_days, na.rm = TRUE),
+  #   q50 = quantile(diff_days, p = 0.5, na.rm = TRUE)
+  # )
+  # %>% ggplot()
+  # + geom_histogram(
+  #   mapping = aes(x = diff_days),
+  #   fill = "salmon"
+  # )
+)
+    
+```
+
+```{r}
+(
+  cc_dfs[[9]]
+  %>% mutate(
+    client_age = as.numeric(client_age)
+  )
+  %>% ggplot()
+  + geom_histogram(
+    mapping = aes(x = client_age)
+  )
+)
+```
+
+```{r}
+(
+  cc_dfs[[10]]
+  %>% mutate(
+    perp_age = as.numeric(perp_age)
+  )
+  %>% ggplot()
+  + geom_histogram(
+    mapping = aes(x = perp_age)
+  )
+)
+```
+
+# Viz
+
+## By subregion
+
+```{r}
+df_cc_subreg_month <- (
+  df_cc_2022_2025
+  %>% filter(
+    year(date_imputed) >= 2022,
+    date_imputed <= "2025-12-31",
+    !is.na(client_subregion)
+  )
+  %>% mutate(
+    date = lubridate::ceiling_date(date_imputed, "month") - lubridate::days(1)
+  )
+  %>% group_by(client_subregion, date)
+  %>% summarise(
+    calls = n(),
+    .groups = "drop"
+  )
+  %>% ungroup()
+  %>% merge(
+    df_pop_reg,
+    by.x = "client_subregion",
+    by.y = "subregion",
+    all.x = TRUE
+  )
+  %>% mutate(
+    calls_per_100k = 1E5 * calls / pop
+  )
+)
+
+df_cc_subreg_year <- (
+  df_cc_subreg_month
+  %>% group_by(year(date))
+  %>% mutate(
+    date = as.Date(paste0(as.character(year(date)), "-07-01"))
+  )
+  %>% ungroup()
+  %>% group_by(client_subregion, date, pop)
+  %>% summarise(
+    calls = sum(calls, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+  %>% mutate(
+    calls_per_100k = 1E5 * calls / (pop * 12)
+  )
+)
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 9
+
+min_year <- min(year(df_cc_subreg_month$date))
+max_year <- max(year(df_cc_subreg_month$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+(
+  ggplot()
+  + geom_line(
+    data = df_cc_subreg_month,
+    mapping = aes(x = date, y = calls_per_100k),
+    color = "#FCA315FF",
+    linewidth = 1
+  )
+  + geom_line(
+    data = df_cc_subreg_year,
+    mapping = aes(x = date, y = calls_per_100k),
+    color = "black",
+    linetype = "dashed",
+    linewidth = 1
+  )
+  + facet_wrap(
+    ~ client_subregion,
+    ncol = 2,
+  )
+  + scale_x_date(
+    breaks = c(
+      as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), 
+      as.Date(paste0(years, "-07-01"))
+    ),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[length(years)] + 1, "-01-01")))
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black"),
+    panel.grid = element_blank(),
+    panel.spacing.x = unit(0.4, "in"),
+    plot.background = element_blank(),
+    plot.margin = margin(l = 10, r = 10),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 15),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Calls per 100k"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "calls_per_100k_by_subregion.png"
+)
+```
+
+## By district
+
+```{r}
+df_cc_distr_month <- (
+  df_cc_2022_2025
+  %>% filter(
+    year(date_imputed) >= 2022,
+    date_imputed <= "2025-12-31",
+    !is.na(client_district)
+  )
+  %>% mutate(
+    date = lubridate::ceiling_date(date_imputed, "month") - lubridate::days(1)
+  )
+  %>% group_by(client_subregion, client_district, date)
+  %>% summarise(
+    calls = n(),
+    .groups = "drop"
+  )
+  %>% ungroup()
+  %>% merge(
+    df_pop_distr,
+    by.x = "client_district",
+    by.y = "district",
+    all.x = TRUE
+  )
+  %>% mutate(
+    calls_per_100k = 1E5 * calls / pop
+  )
+)
+
+df_cc_distr_year <- (
+  df_cc_distr_month
+  %>% group_by(year(date))
+  %>% mutate(
+    date = as.Date(paste0(as.character(year(date)), "-07-01"))
+  )
+  %>% ungroup()
+  %>% group_by(client_subregion, client_district, date, pop)
+  %>% summarise(
+    calls = sum(calls, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+  %>% mutate(
+    calls_per_100k = 1E5 * calls / (pop * 12)
+  )
+)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 2.5
+
+min_year <- min(year(df_cc_distr_month$date))
+max_year <- max(year(df_cc_distr_month$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+(
+  ggplot()
+  + geom_point(
+    data = df_cc_distr_month %>% filter(client_district == "Nakapiripirit"),
+    mapping = aes(x = date, y = calls_per_100k),
+    color = "#FCA315FF",
+    size = 2
+  )
+  + scale_x_date(
+    breaks = c(
+      as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), 
+      as.Date(paste0(years, "-07-01"))
+    ),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[length(years)] + 1, "-01-01")))
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black"),
+    panel.grid = element_blank(),
+    panel.spacing.x = unit(0.4, "in"),
+    plot.background = element_blank(),
+    plot.margin = margin(l = 10, r = 10),
+    plot.title = element_text(size = 18, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 15),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Calls per 100k",
+    title = "Nakapiripirit"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "calls_per_100k_nakapiri.png"
+)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 2.5
+min_year <- min(year(df_cc_distr_month$date))
+max_year <- max(year(df_cc_distr_month$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+(
+  ggplot()
+  + geom_point(
+    data = df_cc_distr_month %>% filter(client_district == "Gulu"),
+    mapping = aes(x = date, y = calls_per_100k),
+    color = "#FCA315FF",
+    size = 2
+  )
+  + scale_x_date(
+    breaks = c(
+      as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), 
+      as.Date(paste0(years, "-07-01"))
+    ),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[length(years)] + 1, "-01-01")))
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black"),
+    panel.grid = element_blank(),
+    panel.spacing.x = unit(0.4, "in"),
+    plot.background = element_blank(),
+    plot.margin = margin(l = 10, r = 10),
+    plot.title = element_text(size = 18, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 15),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Calls per 100k",
+    title = "Gulu"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "calls_per_100k_gulu.png"
+)
+```
+
+## By county
+
+```{r}
+df_cc_county_month <- (
+  df_cc_2022_2025
+  %>% filter(
+    year(date_imputed) > 2022,
+    date_imputed <= "2025-12-31",
+    !is.na(client_county)
+  )
+  %>% mutate(
+    date = lubridate::ceiling_date(date_imputed, "month") - lubridate::days(1)
+  )
+  %>% group_by(client_subregion, client_district, client_county, date)
+  %>% summarise(
+    calls = n(),
+    .groups = "drop"
+  )
+  %>% ungroup()
+  %>% merge(
+    df_pop_county,
+    by.x = "client_county",
+    by.y = "county",
+    all.x = TRUE
+  )
+  %>% mutate(
+    calls_per_100k = 1E5 * calls / pop
+  )
+)
+
+df_cc_county_year <- (
+  df_cc_county_month
+  %>% group_by(year(date))
+  %>% mutate(
+    date = as.Date(paste0(as.character(year(date)), "-07-01"))
+  )
+  %>% ungroup()
+  %>% group_by(client_subregion, client_district, client_county, date, pop)
+  %>% summarise(
+    calls = sum(calls, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+  %>% mutate(
+    calls_per_100k = 1E5 * calls / (pop * 12)
+  )
+)
+```
+
+```{r}
+#| fig-width: 6
+#| fig-height: 3
+(
+  ggplot()
+  + geom_point(
+    data = df_cc_county_month %>% filter(client_district == "Nakapiripirit"),
+    mapping = aes(x = date, y = calls_per_100k, color = client_county),
+    size = 2
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black"),
+    panel.grid = element_blank(),
+    panel.spacing.x = unit(0.4, "in"),
+    plot.background = element_blank(),
+    plot.margin = margin(l = 10, r = 10),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 15)
+  )
+  + labs(
+    x = "Date",
+    y = "Calls per 100k"
+  )
+)
+# ggsave(
+#   path = fig_dir,
+#   filename = "calls_per_100k_nakapiri.png"
+# )
+```
+
+```{r}
+#| fig-width: 6
+#| fig-height: 3
+(
+  ggplot()
+  + geom_point(
+    data = df_cc_distr_month %>% filter(client_district == "Gulu"),
+    mapping = aes(x = date, y = calls_per_100k),
+    color = "#FCA315FF",
+    size = 2
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black"),
+    panel.grid = element_blank(),
+    panel.spacing.x = unit(0.4, "in"),
+    plot.background = element_blank(),
+    plot.margin = margin(l = 10, r = 10),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 15)
+  )
+  + labs(
+    x = "Date",
+    y = "Calls per 100k"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "calls_per_100k_gulu.png"
+)
+```
+
+```{r}
+(
+  df_cc_2022_2025
+  %>% ggplot()
+  + geom_histogram(
+    mapping = aes(x = year(date_of_incident)),
+    binwidth = 1
+  )
+)
+```
+
+```{r}
+(
+  df_cc_2022_2025
+  %>% group_by(client_district)
+  %>% summarise(
+    mean_client_age = mean(client_age, na.rm = TRUE),
+    median_client_age = median(client_age, na.rm = TRUE),
+  )
+)
+```
+
+# Save
+
+```{r}
+df_cc_2022_2025 %>% write_csv(file.path(proc_data_dir, "sauti_cleaned_2022_2025.csv"))
+```
+

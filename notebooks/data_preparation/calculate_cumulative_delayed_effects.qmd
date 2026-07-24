@@ -1,0 +1,463 @@
+---
+title: "Calculate cumulative and delayed effects"
+format: html
+editor: visual
+---
+
+
+## Combine malnutrition and violence
+
+```{r}
+df_health_distr <- (
+  df_maln_distr
+  %>% merge(
+    df_viol_distr,
+    by = c("region", "district", "date"),
+    all.x = TRUE
+  )
+  # %>% merge(
+  #   df_pop %>% select(-district_code),
+  #   by = "district",
+  #   all.x = TRUE
+  # )
+  # %>% pivot_longer(
+  #   cols = -c(district, pop, date),
+  #   names_to = "variable",
+  #   values_to = "value"
+  # )
+  # %>% mutate(
+  #   value_per_1000 = 1000 * value / pop
+  # )
+  # %>% group_by(district, variable)
+  # %>% mutate(
+  #   mean_value = mean(value, na.rm = TRUE),
+  #   sd_value = sd(value, na.rm = TRUE),
+  #   mean_value_per_1000 = mean(value_per_1000, na.rm = TRUE),
+  #   sd_value_per_1000 = sd(value_per_1000, na.rm = TRUE)
+  # )
+  # %>% ungroup()
+  # %>% mutate(
+  #   dev_value = if_else(
+  #     sd_value > 0,
+  #     (value - mean_value) /sd_value,
+  #     0
+  #   ),
+  #   dev_value_per_1000 = if_else(
+  #     sd_value_per_1000 > 0,
+  #     (value_per_1000 - mean_value_per_1000) / sd_value_per_1000,
+  #     0
+  #   )
+  # )
+  # %>% select(
+  #   -c(pop, mean_value, sd_value, mean_value_per_1000, sd_value_per_1000)
+  # )
+  # %>% pivot_wider(
+  #   id_cols = c(district, date),
+  #   names_from = "variable",
+  #   values_from = c(value, dev_value, value_per_1000, dev_value_per_1000)
+  # )
+  %>% arrange(district, date)
+)
+```
+
+```{r}
+df_health_reg <- (
+  df_maln_reg
+  %>% merge(
+    df_viol_reg,
+    by = c("region", "date"),
+    all.x = TRUE
+  )
+  # %>% merge(
+  #   df_pop_reg,
+  #   by = "region",
+  #   all.x = TRUE
+  # )
+  # %>% pivot_longer(
+  #   cols = -c(region, pop, date),
+  #   names_to = "variable",
+  #   values_to = "value"
+  # )
+  # %>% mutate(
+  #   value_per_1000 = 1000 * value / pop
+  # )
+  # %>% group_by(region, variable)
+  # %>% mutate(
+  #   mean_value = mean(value, na.rm = TRUE),
+  #   sd_value = sd(value, na.rm = TRUE),
+    # mean_value_per_1000 = mean(value_per_1000, na.rm = TRUE),
+    # sd_value_per_1000 = sd(value_per_1000, na.rm = TRUE)
+  # )
+  # %>% ungroup()
+  # %>% mutate(
+  #   dev_value = if_else(
+  #     sd_value > 0,
+  #     (value - mean_value) /sd_value,
+  #     0
+  #   ),
+  #   dev_value_per_1000 = if_else(
+  #     sd_value_per_1000 > 0,
+  #     (value_per_1000 - mean_value_per_1000) / sd_value_per_1000,
+  #     0
+  #   )
+  # )
+  # %>% select(
+  #   -c(pop, mean_value, sd_value, mean_value_per_1000, sd_value_per_1000)
+  # )
+  # %>% pivot_wider(
+  #   id_cols = c(region, date),
+  #   names_from = "variable",
+  #   values_from = c(value, dev_value, value_per_1000, dev_value_per_1000)
+  # )
+  %>% arrange(region, date)
+)
+```
+
+## Compounded violence and malnutrition effects
+
+```{r}
+df_health_distr_cum <- (
+  df_health_distr
+  %>% group_by(region, district)
+  %>% mutate(
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 3, fill = NA, align = "right"),
+        .names = "{.col}_3m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 6, fill = NA, align = "right"),
+        .names = "{.col}_6m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 12, fill = NA, align = "right"),
+        .names = "{.col}_12m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 24, fill = NA, align = "right"),
+        .names = "{.col}_24m"
+    )
+  )
+)
+```
+
+```{r}
+df_health_reg_cum <- (
+  df_health_reg
+  %>% group_by(region)
+  %>% mutate(
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 3, fill = NA, align = "right"),
+        .names = "{.col}_3m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 6, fill = NA, align = "right"),
+        .names = "{.col}_6m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 12, fill = NA, align = "right"),
+        .names = "{.col}_12m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 24, fill = NA, align = "right"),
+        .names = "{.col}_24m"
+    )
+  )
+)
+```
+
+## Combine climate variables
+
+```{r}
+df_clim_distr <- (
+  df_utci
+  %>% merge(
+    df_spei %>% select(-c(region, district)),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_rain %>% select(-c(region, district)),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% select(-c(district_code))
+)
+```
+
+```{r}
+colSums(is.na(df_clim_distr))
+```
+
+```{r}
+df_clim_reg <- (
+  df_utci_reg
+  %>% merge(
+    df_spei_reg,
+    by = c("region", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_rain_reg,
+    by = c("region", "date"),
+    all.x = TRUE
+  )
+)
+```
+
+```{r}
+colSums(is.na(df_clim_reg))
+```
+
+## Compounded climate effects
+
+```{r}
+df_clim_distr_month_cum <- (
+  df_clim_distr
+  %>% group_by(region, district)
+  %>% mutate(
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 3, fill = NA, align = "right"),
+        .names = "{.col}_3m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 6, fill = NA, align = "right"),
+        .names = "{.col}_6m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 12, fill = NA, align = "right"),
+        .names = "{.col}_12m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 18, fill = NA, align = "right"),
+        .names = "{.col}_18m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 24, fill = NA, align = "right"),
+        .names = "{.col}_24m"
+    )
+  )
+  %>% select(
+    date,
+    region,
+    district,
+    matches("_\\d+m")
+  )
+)
+```
+
+```{r}
+df_clim_reg_month_cum <- (
+  df_clim_reg
+  %>% group_by(region)
+  %>% mutate(
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 3, fill = NA, align = "right"),
+        .names = "{.col}_3m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 6, fill = NA, align = "right"),
+        .names = "{.col}_6m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 12, fill = NA, align = "right"),
+        .names = "{.col}_12m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 18, fill = NA, align = "right"),
+        .names = "{.col}_18m"
+    ),
+    across(
+      -c(date, matches("_\\d+m")),
+      ~ zoo::rollsum(., k = 24, fill = NA, align = "right"),
+        .names = "{.col}_24m"
+    )
+  )
+  %>% select(
+    date,
+    region,
+    matches("_\\d+m")
+  )
+)
+```
+
+## Combine all
+
+```{r}
+lags <- 1:12
+```
+
+```{r}
+df_distr <- (
+  df_health_distr_cum
+  %>% merge(
+    df_clim_distr_month_cum,
+    by = c("region", "district", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_pop,
+    by = c("region", "district"),
+    all.x = TRUE
+  )
+  %>% select(
+    region,
+    district,
+    date,
+    pop,
+    (matches("_\\d+m") | contains("cases"))
+  )
+  %>% mutate(
+    across(
+      .cols = matches("maln|viol"),
+      .fns = ~ . * 1000 / pop,
+      .names = "{.col}_per_1000"
+    )
+  )
+  %>% select(
+    !(matches("maln|viol") & !contains("per_1000"))
+  )
+  %>% pivot_longer(
+    cols = -c(region, district, pop, date),
+    names_to = "variable",
+    values_to = "value"
+  )
+  %>% group_by(region, district, variable)
+  %>% mutate(
+    mean_value = mean(value, na.rm = TRUE),
+    sd_value = sd(value, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% mutate(
+    dev_value = if_else(
+      sd_value > 0,
+      (value - mean_value) /sd_value,
+      0
+    )
+  )
+  %>% select(
+    -c(mean_value, sd_value)
+  )
+  %>% pivot_wider(
+    id_cols = c(region, district, date),
+    names_from = "variable",
+    values_from = c(value, dev_value)
+  )
+  %>% arrange(region, district, date)
+  %>% group_by(region, district)
+  %>% mutate(
+    across(
+      .cols = matches("_\\d+m") & !contains("viol"),
+      .fns  = setNames(
+        lapply(lags, function(n) function(x) lag(x, n)), # this passes a list of named functions so that then I can use {.fn} later
+        paste0("lag", lags)
+      ),
+      .names = "{.col}_{.fn}"
+    )
+  )
+  %>% ungroup()
+)
+```
+
+```{r}
+df_reg <- (
+  df_health_reg_cum
+  %>% merge(
+    df_clim_reg_month_cum,
+    by = c("region", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_pop_reg,
+    by = c("region"),
+    all.x = TRUE
+  )
+  %>% select(
+    region,
+    date,
+    pop,
+    (matches("_\\d+m") | contains("cases"))
+  )
+  %>% mutate(
+    across(
+      .cols = matches("maln|viol"),
+      .fns = ~ . * 1000 / pop,
+      .names = "{.col}_per_1000"
+    )
+  )
+  %>% select(
+    !(matches("maln|viol") & !contains("per_1000"))
+  )
+  %>% pivot_longer(
+    cols = -c(region, pop, date),
+    names_to = "variable",
+    values_to = "value"
+  )
+  %>% group_by(region, variable)
+  %>% mutate(
+    mean_value = mean(value, na.rm = TRUE),
+    sd_value = sd(value, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% mutate(
+    dev_value = if_else(
+      sd_value > 0,
+      (value - mean_value) /sd_value,
+      0
+    )
+  )
+  %>% select(
+    -c(mean_value, sd_value)
+  )
+  %>% pivot_wider(
+    id_cols = c(region, date),
+    names_from = "variable",
+    values_from = c(value, dev_value)
+  )
+  %>% arrange(region, date)
+  %>% group_by(region)
+  %>% mutate(
+    across(
+      .cols = matches("_\\d+m") & !contains("viol"),
+      .fns  = setNames(
+        lapply(lags, function(n) function(x) lag(x, n)), # passing a named list of functions
+        paste0("lag", lags)
+      ),
+      .names = "{.col}_{.fn}"
+    )
+  )
+  %>% ungroup()
+)
+```
+
+# Save
+
+```{r}
+write_csv(
+  df_distr,  
+  file = file.path(output_data_dir, "climate_maln_viol_by_district.csv")
+)
+```
+
+```{r}
+write_csv(
+  df_reg,  
+  file = file.path(output_data_dir, "climate_maln_viol_by_region.csv")
+)
+```

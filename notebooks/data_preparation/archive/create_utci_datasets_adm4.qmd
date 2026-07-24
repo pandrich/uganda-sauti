@@ -1,0 +1,548 @@
+---
+title: "UTCI Analysis"
+format: html
+editor: visual
+---
+
+# Environment Setup
+
+```{r setup}
+# Packages
+library(tidyverse)
+library(tidyterra)
+library(sf)
+library(paletteer)
+library(patchwork)
+
+# Path Structure
+root <- rprojroot::has_file("uganda-sauti.Rproj")$make_fix_file()
+raw_data_dir <- root("data/raw")
+utci_data_dir <- root("data/raw/climate/utci")
+proc_data_dir <- root("data/processed/climate/utci")
+dir.create(proc_data_dir, showWarnings = FALSE)
+fig_dir <- root("figures")
+```
+
+# Functions
+
+```{r}
+build_utci_daily <- function(data_dir, adm_shapes) {
+  print(paste0("Starting UTCI data processing"))
+  rast_files <- list.files(data_dir, pattern = "^ECMWF_utci_daily_stats", full.names = TRUE, recursive = TRUE)
+  thresholds <- round(quantile(seq_along(rast_files), probs = c(0, 0.25, 0.5, 0.75, 1)))
+  dfs_utci_daily <- list()
+  for (i in seq_along(rast_files)) {
+    if (i %in% thresholds) {
+      thresh_idx <- which(thresholds == i)
+      print(paste0(names(thresh_idx), " complete"))
+    }
+    rast_utci <- terra::rast(rast_files[[i]])["utci_daily_max"]
+    date <- str_split_i(terra::time(rast_utci)[[1]], " ", 1)
+    dfs_utci_daily[[i]] <- (
+      rast_utci
+      %>% exactextractr::exact_extract(
+        adm_shapes,
+        fun = "weighted_mean",
+        weights = "area",
+        max_cells_in_memory = 176067000,
+        append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+        progress = FALSE
+      )
+      %>% mutate(
+        date = as.Date(date, format = "%Y-%m-%d"),
+        utci_max = weighted_mean - 273.15
+      )
+    )
+  }
+  df_utci <- (
+    bind_rows(dfs_utci_daily)
+    %>% select(-weighted_mean)
+  )
+  df_utci %>% write_csv(file.path(proc_data_dir, "utci_max_daily_by_adm4.csv"))
+  df_utci
+}
+
+build_weighted_utci_daily <- function(data_dir, rast_pop, adm_pop, adm_shapes, age_disag = FALSE) {
+  if (age_disag) {
+    file_name = "age_weighted_utci_max_daily_by_adm4"
+  } else {
+    file_name = "weighted_utci_max_daily_by_adm4"
+  }
+  dfs_utci_daily <- lst()
+  rast_files <- list.files(data_dir, pattern = "^ECMWF_utci_daily_stats", full.names = TRUE, recursive = TRUE)
+  thresholds <- round(quantile(seq_along(rast_files), probs = c(0, 0.25, 0.5, 0.75, 1)))
+  for (i in seq_along(rast_files)) {
+    if (i %in% thresholds) {
+      thresh_idx <- which(thresholds == i)
+      print(paste0(names(thresh_idx), " complete"))
+    }
+    rast_utci <- terra::rast(rast_files[[i]])["utci_daily_max"]
+    date <- terra::time(rast_utci)[[1]]
+    rast_utci_fine <- terra::resample(rast_utci, rast_pop)
+    rast_utci_weighted <- rast_utci_fine * rast_pop
+    dfs_utci_daily[[i]] <- (
+      rast_utci_weighted
+      %>% exactextractr::exact_extract(
+        adm_shapes,
+        fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+        max_cells_in_memory = 176067000,
+        append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+        progress = FALSE
+      )
+      %>% merge(
+        adm_pop,
+        by = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+        all.x = TRUE
+      )
+      %>% mutate(
+        date = as.Date(date, format = "%Y-%m-%d"),
+        utci_max = (result / pop) - 273.15
+      )
+    )
+  }
+  df_utci <- (
+    bind_rows(dfs_utci_daily)
+    %>% select(-c(pop, result))
+  )
+  df_utci %>% write_csv(file.path(proc_data_dir, paste0(file_name, ".csv")))
+  df_utci
+}
+```
+
+# Data Import
+
+## Geographies
+
+From: https://data.humdata.org/dataset/cod-ab-uga
+
+```{r}
+sf_uga <- (
+  st_read(
+    dsn = file.path(
+      raw_data_dir,
+      "geographies",
+      "uga_admin_boundaries",
+      "uga_admin4.geojson"
+    )
+  )
+  %>% select(
+    adm1_name,
+    adm2_name,
+    adm3_name,
+    adm4_name,
+    lon = center_lon,
+    lat = center_lat
+  )
+)
+```
+
+## All Population
+
+```{r}
+rast_pop <- (
+  terra::rast(
+    file.path(raw_data_dir, "population", "uga_pop_2024_CN_1km_R2025A_UA_v1.tif")
+  )
+  %>% rename(
+    pop = global_pop_2024_CN_1km_R2025A_v1
+  )
+)
+```
+
+```{r}
+adm_pop <- (
+  rast_pop
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name")
+  )
+  %>% rename(
+    pop = result
+  )
+)
+```
+
+## 10-19 Female Population
+
+```{r}
+# Age brackets to consider
+ages <- c(10, 15)
+```
+
+```{r}
+rast_pops <- list()
+for (i in seq_along(ages)) {
+  rast_pops[[i]] <- (
+    terra::rast(
+      file.path(
+        raw_data_dir, 
+        "population", 
+        "uga_agesex_structures_2024_CN_1km_R2025A_UA_v1",
+        sprintf("uga_f_%02d_2024_CN_1km_R2025A_UA_v1.tif", ages[[i]])
+      )
+    )
+    %>% rename(
+      pop = sprintf("global_f_%02d_2024_CN_1km_R2025A_v1", ages[[i]])
+    )
+  )
+}
+
+rast_popf_10_19 <- (
+  sum(terra::rast(rast_pops))
+  %>% rename(
+    pop = sum
+  )
+)
+```
+
+```{r}
+adm_popf_10_19 <- (
+  rast_popf_10_19
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name")
+  )
+  %>% rename(
+    pop = result
+  )
+)
+```
+
+# Method Outline
+
+```{r}
+# For plotting
+xlims <- c(29.55, 35.04)
+ylims <- c(-1.49, 4.25)
+plot_extent <- terra::ext(xlims[1] - 0.5, xlims[2] + 0.5, ylims[1] - 0.5, ylims[2] + 0.5)
+```
+
+## UTCI in country
+
+Data obtained using the Climate Data Store API
+
+```{r}
+rast_files <- list.files(utci_data_dir, pattern = "^ECMWF_utci_daily_stats", full.names = TRUE, recursive = TRUE)
+rast_utci <- terra::rast(rast_files[[1]])["utci_daily_max"]
+date <- terra::time(rast_utci)[[1]]
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 4
+(
+  ggplot()
+  + geom_spatraster(
+    data = (rast_utci - 273.15),
+    mapping = aes(fill = utci_daily_max)
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+    # linewidth = 1.1
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + labs(
+    fill = "UTCI"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "utci_grid.png",
+  width = 5,
+  height = 4
+)
+```
+
+## Downsample one time step
+
+```{r}
+rast_utci_fine <- terra::resample(rast_utci, rast_pop)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 4
+(
+  ggplot()
+  + geom_spatraster(
+    data = rast_utci_fine %>% terra::crop(plot_extent),
+    mapping = aes(fill = utci_daily_max)
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "UTCI"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "utci_fine_zoom.png",
+  width = 5,
+  height = 4
+)
+```
+
+## Population scaled UTCI
+
+```{r}
+rast_utci_weighted <- rast_utci_fine * rast_pop
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+p1 <- (
+  ggplot()
+  + geom_spatraster(
+    data = rast_pop %>% terra::crop(plot_extent),
+    mapping = aes(fill = pop)
+  )
+  + scale_fill_paletteer_c(
+    "scico::devon",
+    na.value = "transparent",
+    direction = -1
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "Population"
+  )
+)
+
+p2 <- (
+  ggplot()
+  + geom_spatraster(
+    data = rast_utci_weighted %>% terra::crop(plot_extent),
+    mapping = aes(fill = utci_daily_max)
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_uga,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "UTCI * Population"
+  )
+)
+
+p1 + p2
+
+ggsave(
+  path = fig_dir,
+  filename = "utci_pop.png",
+  width = 6.5,
+  height = 4
+)
+```
+
+## Weighted UTCI
+
+```{r}
+df_utci_daily <- (
+  rast_utci_weighted
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+    progress = FALSE
+  )
+  %>% merge(
+    adm_pop,
+    by = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+    all.x = TRUE
+  )
+  %>% mutate(
+    date = as.Date(date, format = "%Y-%m-%d"),
+    utci_max = (result / pop) - 273.15
+  )
+  %>% select(-result)
+)
+```
+
+```{r}
+sf_utci_daily <- (
+  sf_uga
+  %>% select(c("adm1_name", "adm2_name", "adm3_name", "adm4_name"))
+  %>% merge(
+    df_utci_daily,
+    by = c("adm1_name", "adm2_name", "adm3_name", "adm4_name"),
+    all.x = TRUE
+  )
+)
+```
+
+```{r}
+#| fig-width: 4
+#| fig-height: 5
+(
+  ggplot()
+  + geom_sf(
+    data = sf_utci_daily,
+    mapping = aes(fill = utci_max),
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5, margin = margin(b = 0)),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 16, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 14),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + labs(
+    title = "Weighted UTCI Index",
+    fill = "Max daily UTCI"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "utci_weighted.png",
+  width = 4,
+  height = 5
+)
+```
+
+# Generate UTCI dataset
+
+```{r}
+df_utci <- build_utci_daily(utci_data_dir, sf_uga)
+```
+
+# Generate Population Weighted UTCI datasets
+
+```{r}
+df_weighted_utci <- build_weighted_utci_daily(utci_data_dir, rast_pop, adm_pop, sf_uga)
+```
+
+# Generate Population Weighted UTCI datasets
+
+```{r}
+df_age_weighted_utci <- build_weighted_utci_daily(utci_data_dir, rast_popf_10_19, adm_popf_10_19, sf_uga, age_disag = TRUE)
+```
+
+# Save
+
+```{r}
+df_utci %>% write_csv(file.path(proc_data_dir, "utci_max_daily_by_adm4.csv"))
+```
+
+```{r}
+df_weighted_utci %>% write_csv(file.path(proc_data_dir, "weighted_utci_max_daily_by_adm4.csv"))
+```
+
+```{r}
+df_age_weighted_utci %>% write_csv(file.path(proc_data_dir, "age_weighted_utci_max_daily_by_adm4.csv"))
+```

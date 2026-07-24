@@ -1,0 +1,538 @@
+---
+title: "temp Analysis"
+format: html
+editor: visual
+---
+
+# Environment Setup
+
+```{r setup}
+# Packages
+library(tidyverse)
+library(tidyterra)
+library(sf)
+library(paletteer)
+library(patchwork)
+
+# Path Structure
+root <- rprojroot::has_file("uganda-sauti.Rproj")$make_fix_file()
+geo_data_dir <- root("data/raw/geographies")
+temp_data_dir <- root("data/raw/climate/temperature")
+proc_data_dir <- root("data/processed/climate/temperature")
+dir.create(proc_data_dir, showWarnings = FALSE)
+src_dir <- root("src")
+fig_dir <- root("figures")
+```
+
+# Functions
+
+```{r}
+source(file.path(src_dir, "data_processing.R"))
+```
+
+# Data Import
+
+## Geographies
+
+### Uganda
+
+```{r}
+sf_uga <- (
+  st_read(
+    file.path(
+      geo_data_dir,
+      "uganda_herbert",
+      "uganda_districts.shp"
+    ),
+  )
+  %>% rename_with(tolower)
+  %>% mutate(
+    country = "Uganda",
+    district = recode_values(
+      district,
+      "SSEMBABULE" ~ "Sembabule",
+      "KASSNDA" ~ "Kassanda",
+      "MADI OKOLLO" ~ "Madi-Okollo",
+      "NAMUTUNMBA" ~ "Namutumba",
+      default = str_to_title(district)
+    )
+  )
+  %>% select(
+    country,
+    adm_code = objectid,
+    adm_name = district
+  )
+  %>% st_transform(4326)
+)
+```
+
+## Population
+
+```{r}
+rast_pop_uga <- (
+  terra::rast(
+    file.path(raw_data_dir, "population", "uga_pop_2024_CN_1km_R2025A_UA_v1.tif")
+  )
+  %>% rename(
+    pop = global_pop_2024_CN_1km_R2025A_v1
+  )
+)
+```
+
+```{r}
+adm_pop_uga <- (
+  rast_pop_uga
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("adm_code", "adm_name")
+  )
+  %>% rename(
+    pop = result
+  )
+)
+```
+
+
+## Temperature
+
+Data from ERA5 received from Neil
+
+```{r}
+rast_temp <- terra::rast(
+  file.path(
+    raw_data_dir, 
+    "temp_2m",
+    "era5_t2m_max_2000-2022.nc"
+  )
+)
+```
+
+# Method Outline
+
+```{r}
+# For plotting
+xlims <- c(32.1, 33.05)
+ylims <- c(-26.9, -25.5)
+plot_extent <- terra::ext(xlims[1] - 0.5, xlims[2] + 0.5, ylims[1] - 0.5, ylims[2] + 0.5)
+```
+
+## Temperature in country
+
+```{r}
+rast_temp_moz <- rast_temp %>% terra::crop(terra::vect(sf_moz %>% st_union()))
+rast_times <- terra::time(rast_temp_moz)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 4
+(
+  ggplot()
+  + geom_spatraster(
+    data = rast_temp_moz[[1]],
+    mapping = aes(fill = t2m_max_1)
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_moz,
+    fill = NA,
+    color = "black",
+    # linewidth = 1.1
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + labs(
+    fill = "Temperature"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "temp_grid_moz.png",
+  width = 5,
+  height = 4
+)
+```
+
+## Downsample one time step
+
+```{r}
+rast_temp_fine_moz <- terra::resample(rast_temp_moz[[1]], rast_pop_moz_2022)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 4
+(
+  ggplot()
+  + geom_spatraster(
+    data = rast_temp_fine_moz %>% terra::crop(plot_extent),
+    mapping = aes(fill = t2m_max_1)
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_moz,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "temp"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "temp_fine_moz_zoom.png",
+  width = 5,
+  height = 4
+)
+```
+
+## Population scaled temperature
+
+```{r}
+rast_temp_weighted_moz <- rast_temp_fine_moz * rast_pop_moz_2022
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 4
+
+p1 <- (
+  ggplot()
+  + geom_spatraster(
+    data = rast_pop_moz_2022 %>% terra::crop(plot_extent),
+    mapping = aes(fill = pop)
+  )
+  + scale_fill_paletteer_c(
+    "scico::devon",
+    na.value = "transparent",
+    direction = -1
+  )
+  + geom_sf(
+    data = sf_moz,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "Population"
+  )
+)
+
+p2 <- (
+  ggplot()
+  + geom_spatraster(
+    data = rast_temp_weighted_moz %>% terra::crop(plot_extent),
+    mapping = aes(fill = t2m_max_1)
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + geom_sf(
+    data = sf_moz,
+    fill = NA,
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + coord_sf(
+    xlim = xlims,
+    ylim = ylims
+  )
+  + labs(
+    fill = "Temperature * Population"
+  )
+)
+
+p1 + p2
+
+ggsave(
+  path = fig_dir,
+  filename = "temp_pop.png",
+  width = 6.5,
+  height = 4
+)
+```
+
+## Weighted temp
+
+```{r}
+df_temp_daily_moz <- (
+  rast_temp_weighted_moz
+  %>% exactextractr::exact_extract(
+    sf_moz,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("adm_code"),
+    progress = FALSE
+  )
+  %>% merge(
+    adm_pop_moz_2022,
+    by = "adm_code",
+    all.x = TRUE
+  )
+  %>% mutate(
+    date = as.Date(rast_times[1], format = "%Y-%m-%d"),
+    temp_2m_max = (result / pop) - 273.15
+  )
+)
+```
+
+```{r}
+sf_temp_daily_moz <- (
+  sf_moz
+  %>% merge(
+    df_temp_daily_moz,
+    by = "adm_code",
+    all.x = TRUE
+  )
+)
+```
+
+```{r}
+#| fig-width: 4
+#| fig-height: 5
+(
+  ggplot()
+  + geom_sf(
+    data = sf_temp_daily_moz,
+    mapping = aes(fill = temp_2m_max),
+    color = "black",
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5, margin = margin(b = 0)),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    legend.key.height = unit(50, "pt"),
+    legend.title = element_text(size = 16, angle = 90, hjust = 0.5),
+    legend.text = element_text(size = 14),
+    legend.background = element_blank(),
+    legend.title.position = "right",
+  )
+  + scale_fill_paletteer_c(
+    "scico::vik",
+    na.value = "transparent",
+  )
+  + labs(
+    title = "Weighted Temperature",
+    fill = "Max daily temperature"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "temp_weighted_moz.png",
+  width = 4,
+  height = 5
+)
+```
+
+# Generate datasets
+
+## Raw temperature dataset
+
+```{r}
+df_temp <- build_temp_daily(rast_temp, sf_all)
+```
+
+## All Population Weighted Temperature
+
+### Mozambique
+
+```{r}
+df_weighted_temp_moz <- build_weighted_temp_daily_country("MOZ", country_map, rast_temp, rast_pop_moz_2022, adm_pop_moz_2022, sf_moz)
+```
+
+### Zimbabwe
+
+```{r}
+df_weighted_temp_zwe <- build_weighted_temp_daily_country("ZWE", country_map, rast_temp, rast_pop_zwe_2022, adm_pop_zwe_2022, sf_zwe)
+```
+
+### Lesotho
+
+```{r}
+df_weighted_temp_lso <- build_weighted_temp_daily_country("LSO", country_map, rast_temp, rast_pop_lso_2022, adm_pop_lso_2022, sf_lso)
+```
+
+### Namibia
+
+```{r}
+df_weighted_temp_nam <- build_weighted_temp_daily_country("NAM", country_map, rast_temp, rast_pop_nam_2022, adm_pop_nam_2022, sf_nam)
+```
+
+### Zambia
+
+```{r}
+df_weighted_temp_zmb <- build_weighted_temp_daily_country("ZMB", country_map, rast_temp, rast_pop_zmb_2022, adm_pop_zmb_2022, sf_zmb)
+```
+
+### Uganda
+
+```{r}
+df_weighted_temp_uga <- build_weighted_temp_daily_country("UGA", country_map, rast_temp, rast_pop_uga_2022, adm_pop_uga_2022, sf_uga)
+```
+
+### Kenya
+
+```{r}
+df_weighted_temp_ken <- build_weighted_temp_daily_country("KEN", country_map, rast_temp, rast_pop_ken_2022, adm_pop_ken_2022, sf_ken)
+```
+
+## Girl Population Weighted Temperature
+
+### Mozambique
+
+```{r}
+df_girl_weighted_temp_moz <- build_weighted_temp_daily_country("MOZ", country_map, rast_temp, rast_popf_10_19_moz, adm_popf_10_19_moz, sf_moz)
+```
+
+### Zimbabwe
+
+```{r}
+df_girl_weighted_temp_zwe <- build_weighted_temp_daily_country("ZWE", country_map, rast_temp, rast_popf_10_19_zwe, adm_popf_10_19_zwe, sf_zwe)
+```
+
+### Lesotho
+
+```{r}
+df_girl_weighted_temp_lso <- build_weighted_temp_daily_country("LSO", country_map, rast_temp, rast_popf_10_19_lso, adm_popf_10_19_lso, sf_lso)
+```
+
+### Namibia
+
+```{r}
+df_weighted_temp_nam <- build_weighted_temp_daily_country("NAM", country_map, rast_temp, rast_popf_10_19_nam, adm_popf_10_19_nam, sf_nam)
+```
+
+### Zambia
+
+```{r}
+df_weighted_temp_zmb <- build_weighted_temp_daily_country("ZMB", country_map, rast_temp, rast_popf_10_19_zmb, adm_popf_10_19_zmb, sf_zmb)
+```
+
+### Uganda
+
+```{r}
+df_weighted_temp_uga <- build_weighted_temp_daily_country("UGA", country_map, rast_temp, rast_popf_10_19_uga, adm_popf_10_19_uga, sf_uga)
+```
+
+### Kenya
+
+```{r}
+df_girl_weighted_temp_ken <- build_weighted_temp_daily_country("KEN", country_map, rast_temp, rast_popf_10_19_ken, adm_popf_10_19_ken, sf_ken)
+```
+
+# Save
+
+```{r}
+df_temp %>% write_csv(file.path(proc_data_dir, "temp_max_daily_all_countries.csv"))
+```
+
+```{r}
+df_weighted_temp <- bind_rows(
+  df_weighted_temp_moz,
+  df_weighted_temp_zwe,
+  df_weighted_temp_lso,
+  df_weighted_temp_nam,
+  df_weighted_temp_zmb,
+  df_weighted_temp_uga,
+  df_weighted_temp_ken
+)
+ 
+df_weighted_temp %>% write_csv(file.path(proc_data_dir, "weighted_temp_max_daily_all_countries.csv"))
+```
+
+```{r}
+df_girl_weighted_temp <- bind_rows(
+  df_girl_weighted_temp_moz,
+  df_girl_weighted_temp_zwe,
+  df_girl_weighted_temp_lso,
+  df_girl_weighted_temp_nam,
+  df_girl_weighted_temp_zmb,
+  df_girl_weighted_temp_uga,
+  df_girl_weighted_temp_ken
+)
+ 
+df_girl_weighted_temp %>% write_csv(file.path(proc_data_dir, "age_weighted_temp_max_daily_all_countries.csv"))
+```

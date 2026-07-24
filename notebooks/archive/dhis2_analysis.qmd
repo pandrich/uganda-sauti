@@ -1,0 +1,5475 @@
+---
+title: "Uganda Disaster Analysis"
+format: html
+editor: visual
+---
+
+# Environment Setup
+
+```{r setup}
+library(tidyverse)
+library(tidyterra)
+library(readxl)
+library(sf)
+library(patchwork)
+library(paletteer)
+library(ggtext)
+library(scales)
+
+# Set random seed
+nb_name <- "Agile 2025 - Data Exploration"
+seed <- sum(sapply(str_split(nb_name, pattern = "", simplify = TRUE), FUN = utf8ToInt))
+
+# Folder structure
+root <- rprojroot::has_file("agile2025.Rproj")$make_fix_file()
+raw_data_dir <- root("data/raw")
+proc_data_dir <- root("data/processed")
+output_data_dir <- root("data/processed/uganda")
+dir.create(proc_data_dir, showWarnings = FALSE)
+fig_dir <- root("figures")
+dir.create(fig_dir, showWarnings = FALSE)
+video_dir <- root("videos")
+dir.create(video_dir, showWarnings = FALSE)
+
+# Viz settings
+col_palette <- c("#dc7726", "#eebb93", "#ecc046", "#f6e0a3", "#0292b7", "#81c9db", "#97DECE", "#35A29F")
+```
+
+# Functions
+
+```{r}
+clean_column_name <- function(cols) {
+  cols <- tolower(cols)
+  cols <- gsub("[.:,'()-/?]", "", cols)
+  cols <- str_squish(cols)
+  for (i in 1:length(cols)) {
+    cols[i] <- paste0(unlist(strsplit(cols[i], " ")), collapse = "_")
+  }
+  cols
+}
+
+load_dhis_viol_data <- function(filename) {
+  filepath <- file.path(raw_data_dir, "Uganda", "DHIS2", filename)
+  sheet_names <- excel_sheets(filepath)
+  dfs <- list()
+  for (i in 1:length(sheet_names)) {
+    dhis_raw <- read_xlsx(
+      file.path(raw_data_dir, "Uganda", "DHIS2", filename),
+      sheet = sheet_names[i],
+      col_names = FALSE,
+      .name_repair = "unique_quiet"
+    )
+    headers <- as_tibble(t(zoo::na.locf(t(dhis_raw[1:4, 1:(dim(dhis_raw)[2] -1)]))))
+    combined_names <- apply(headers, 2, function(x) paste(x, collapse = "_"))
+  
+    df_dhis <- (
+      read_xlsx(
+        file.path(raw_data_dir, "Uganda", "DHIS2", filename),
+        sheet = sheet_names[i],
+        skip = 5,
+        col_names = FALSE,
+        .name_repair = "unique_quiet"
+      )
+      %>% select(-last_col())
+      %>% head(-1)
+    )
+    colnames(df_dhis) <- combined_names
+  
+    dfs[[i]] <- (
+      df_dhis
+      %>% rename(
+        district = 1
+      )
+      %>% pivot_longer(
+        cols = -district,
+        names_to = c("variable", "month", "sex", "age_bracket"),
+        names_sep = "_",
+        values_to = "cases"
+      )
+      %>% mutate(
+        year = sheet_names[i],
+        sex = if_else(
+          variable == "Abortions due to Gender-Based Violence",
+          "Female",
+          sex
+        )
+      )
+    )
+  }
+  (
+    bind_rows(dfs)
+    %>% mutate(
+      district = str_squish(str_remove_all(district, "District")),
+      date = lubridate::ceiling_date(
+        as.Date(paste(year, month, "01", sep="-"), "%Y-%B-%d"),
+        "month"
+      ) - lubridate::days(1),
+      cases = replace_na(cases, 0)
+    )
+    # %>% group_by(district, date, variable, sex, age_bracket)
+    # %>% summarise(
+    #   cases = sum(cases, na.rm = TRUE),
+    #   .groups = "drop"
+    # )
+    %>% select(-c("month", "year"))
+    %>% arrange(district, date, variable, sex, age_bracket)
+  )
+}
+
+load_dhis_maln_data <- function(filename) {
+  filepath <- file.path(raw_data_dir, "Uganda", "DHIS2", filename)
+  sheet_names <- excel_sheets(filepath)
+  dfs <- list()
+  for (i in 1:length(sheet_names)) {
+    dhis_raw <- read_xlsx(
+      file.path(raw_data_dir, "Uganda", "DHIS2", filename),
+      sheet = sheet_names[i],
+      col_names = FALSE,
+      .name_repair = "unique_quiet"
+    )
+    headers <- as_tibble(t(zoo::na.locf(t(dhis_raw[1:2, 1:(dim(dhis_raw)[2] -1)]))))
+    combined_names <- apply(headers, 2, function(x) paste(x, collapse = "_"))
+  
+    df_dhis <- (
+      read_xlsx(
+        file.path(raw_data_dir, "Uganda", "DHIS2", filename),
+        sheet = sheet_names[i],
+        skip = 2,
+        col_names = FALSE,
+        .name_repair = "unique_quiet"
+      )
+      %>% select(-last_col())
+    )
+    colnames(df_dhis) <- combined_names
+  
+    dfs[[i]] <- (
+      df_dhis
+      %>% rename(
+        district = "Data element_District/Month"
+      )
+      %>% pivot_longer(
+        cols = -district,
+        names_to = c("variable", "month"),
+        names_sep = "_",
+        values_to = "cases"
+      )
+      %>% mutate(
+        year = sheet_names[i],
+        # sex = if_else(
+        #   variable == "Abortions due to Gender-Based Violence",
+        #   "Female",
+        #   sex
+        # )
+      )
+    )
+  }
+  (
+    bind_rows(dfs)
+    %>% mutate(
+      district = str_squish(str_remove_all(district, "District")),
+      date = lubridate::ceiling_date(
+        as.Date(paste(year, month, "01", sep="-"), "%Y-%B-%d"),
+        "month"
+      ) - lubridate::days(1),
+      cases = replace_na(cases, 0)
+    )
+    %>% arrange(district, date, variable)
+  )
+}
+```
+
+# Parameters
+
+```{r params}
+
+regions_with_operations <- c(
+  "Mayuge",
+  "Budaka",
+  "Nakapiripiti",
+  "Tororo",
+  "Bulambuli",
+  "Soroti",
+  "Lira",
+  "Napak",
+  "Kamuli",
+  "Kayunga",
+  "Luuka",
+  "Sironko"
+)
+
+elgon_region <- c(
+  "Bududa",
+  "Bukedea",
+  "Bukwo",
+  "Bulambuli",
+  "Butaleja",
+  "Kapchorwa",
+  "Kween",
+  "Manafwa",
+  "Mbale", 
+  "Namisindwa",
+  "Sironko", 
+  "Tororo"
+)
+
+karamoja_region <- c(
+  "Abim",
+  "Amudat",
+  "Kaabong", 
+  "Karenga",
+  "Kotido", 
+  "Moroto",
+  "Nabilatuk",
+  "Nakapiripirit",
+  "Napak"
+)
+
+rwenzori_region <- c(
+  "Bundibugyo",
+  "Bunyangabu",
+  "Kasese"
+)
+
+teso_region <- c(
+  "Amuria",
+  "Kapelebyong",
+  "Katakwi",
+  "Kumi",
+  "Bukedea",
+  "Butebo",
+  "Budaka"
+)
+
+west_nile_region <- c(
+  "Adjumani",
+  "Madi Okollo",
+  "Zombo"
+)
+  
+
+commodities_to_plot <- c("Maize (white)", "Maize flour", "Cassava flour", "Sorghum")
+
+
+
+
+
+```
+
+# Load data
+
+## Geometries
+
+From data sent by Herbert
+
+```{r load_data geom}
+# Sys.setenv(SHAPE_RESTORE_SHX='YES')
+sf_uga <- (
+  st_read(
+    file.path(
+      raw_data_dir,
+      "geographies",
+      "uganda_herbert",
+      "uganda_districts.shp"
+    ),
+  )
+  %>% rename_with(tolower)
+  %>% mutate(
+    district = case_match(
+      district,
+      "SSEMBABULE" ~ "Sembabule",
+      "KASSNDA" ~ "Kassanda",
+      "MADI OKOLLO" ~ "Madi-Okollo",
+      "NAMUTUNMBA" ~ "Namutumba",
+      .default = str_to_title(district)
+    )
+  )
+  %>% select(
+    district_code = objectid,
+    district
+  )
+  %>% st_transform(4326)
+)
+```
+
+## All Population
+
+```{r}
+rast_pop <- (
+  terra::rast(
+    file.path(raw_data_dir, "population", "uga_pop_2024_CN_1km_R2025A_UA_v1.tif")
+  )
+  %>% rename(
+    pop = global_pop_2024_CN_1km_R2025A_v1
+  )
+)
+```
+
+```{r}
+df_pop <- (
+  rast_pop
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("district_code", "district")
+  )
+  %>% rename(
+    pop = result
+  )
+)
+```
+
+## Girl Population
+
+```{r}
+# Age brackets to consider
+ages <- c(10, 15)
+```
+
+```{r}
+rast_pops <- list()
+for (i in seq_along(ages)) {
+  rast_pops[[i]] <- (
+    terra::rast(
+      file.path(
+        raw_data_dir, 
+        "population", 
+        "disaggregated",
+        "uga_agesex_structures_2024_CN_1km_R2025A_UA_v1",
+        sprintf("uga_f_%02d_2024_CN_1km_R2025A_UA_v1.tif", ages[[i]])
+      )
+    )
+    %>% rename(
+      pop = sprintf("global_f_%02d_2024_CN_1km_R2025A_v1", ages[[i]])
+    )
+  )
+}
+
+rast_popf_10_19_uga <- (
+  sum(terra::rast(rast_pops))
+  %>% rename(
+    pop = sum
+  )
+)
+```
+
+```{r}
+df_pop_girls <- (
+  rast_popf_10_19_uga
+  %>% exactextractr::exact_extract(
+    sf_uga,
+    fun = function(values, coverage_fraction) sum(values * coverage_fraction, na.rm = TRUE),
+    max_cells_in_memory = 176067000,
+    append_cols = c("district_code", "district")
+  )
+  %>% rename(
+    popf_10_19 = result
+  )
+)
+```
+
+## Crop cycles
+
+```{r}
+df_crops <- (
+  read_csv(
+    file.path(
+      raw_data_dir, 
+      "crop",
+      "harvestStat",
+      "hvstat_africa_data_v1.0.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country %in% c("Uganda"),
+    qc_flag == 0,
+    product %in% c("Maize", "Sorghum", "Wheat", "Cassava", "Millet", "Rice", "Sweet Potatoes"),
+    !is.na(production),
+    harvest_year >= 2000
+  )
+  %>% group_by(country, admin_1, harvest_year)
+  %>% slice_max(
+    order_by = production,
+    n = 1,
+    with_ties = FALSE,
+  )
+  %>% ungroup()
+  %>% mutate(
+    planting_date = make_date(year = planting_year, month = planting_month, day = 1),
+    harvest_date = make_date(year = harvest_year, month = harvest_month, day = 1),
+  )
+  %>% rowwise()
+  %>% mutate(
+    date = list(
+      seq(
+        from = planting_date,
+        to = harvest_date,
+        by = "month"
+      )
+    )
+  )
+  %>% unnest(date)
+  %>% ungroup()
+  %>% mutate(
+    date = ceiling_date(date, unit = "month") - days()
+  )
+  %>% select(
+    country,
+    district = admin_1,
+    date
+  )
+  %>% mutate(
+    crop_season = 1
+  )
+)
+```
+
+## Food Prices
+
+Data from: https://data.humdata.org/dataset/global-wfp-food-prices We process this data with the notebook `preprocess_food_prices.qmd` to extract a time series of the Maize (white) prices where we attempt to interpolate the missing values using neighboring districts.
+
+```{r}
+df_food_prices <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "food_prices",
+      "food_prices_adm.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+)
+```
+
+## Crop and Rangeland Warnings
+
+data from: https://data.jrc.ec.europa.eu/collection/id-0112
+
+This dataset does not contain data for all districts. The separation of "City" districts is not included and some others don't appear.
+
+```{r}
+df_crop_warn <- (
+  read_delim(
+    file.path(raw_data_dir, "crop", "warnings_l2_ts", "warnings_l2_ts.csv"),
+    show_col_types = FALSE,
+    delim = ";",
+    lazy = TRUE
+  )
+  %>% filter(
+    asap0_name == "Uganda",
+    date >= "2020-01-01"
+  )
+  %>% group_by(asap2_name, month = floor_date(date, "month"))
+  %>% summarise(
+    w_crop = mean(w_crop, na.rm = TRUE),
+    w_range = mean(w_range, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% mutate(
+    date = ceiling_date(month, "month") - days(1),
+    asap2_name = case_match(
+      asap2_name,
+      "Ssembabule" ~ "Sembabule",
+      .default = asap2_name
+    )
+  )
+  %>% select(
+    district = asap2_name,
+    date,
+    w_crop,
+    w_range
+  )
+)
+```
+
+```{r}
+(
+  df_crop_warn
+  %>% ggplot()
+  + geom_line(
+    aes(
+      x = date,
+      y = w_crop,
+      color = district
+    )
+  )
+  + guides(
+    color = "none"
+  )
+)
+```
+
+## Food Insecurity
+
+https://data.humdata.org/dataset/uganda-acute-food-insecurity-country-data
+
+This variable requires some work because the "area" is not always a district, it depends on how extensive the food insecurity warning is.
+
+```{r}
+fs_cols <- (
+  read_csv(
+    file.path(raw_data_dir, "food_security", "ipc_uga_area_long.csv"),
+    show_col_types = FALSE,
+    n_max = 0
+  )
+  %>% names()
+)
+
+df_fs <- (
+  read_csv(
+    file.path(raw_data_dir, "food_security", "ipc_uga_area_long.csv"),
+    show_col_types = FALSE,
+    col_names = fs_cols,
+    skip = 2
+  )
+  %>% rename_with(tolower)
+  %>% filter(
+    `validity period` == "current",
+    !(phase %in% c("all", "3+")),
+    is.na(`level 1`)
+  )
+  %>% select(
+    area,
+    date = to,
+    phase,
+    percentage
+  )
+  %>% pivot_wider(
+    id_cols = c(area, date),
+    names_from = phase,
+    values_from = percentage,
+    names_prefix = "fs_level_"
+  )
+  %>% mutate(
+    fs_level_above_3 = rowSums(select(., c(fs_level_3, fs_level_4, fs_level_5)))
+  )
+  %>% arrange(area, date)
+)
+```
+
+## Malnutrition
+
+```{r}
+df_maln <- load_dhis_maln_data("Nutrition_Data.xlsx")
+```
+
+## NDVI
+
+https://data.humdata.org/dataset/uga-ndvi-subnational
+
+For this one we need to sort out the mapping between the admin codes and other datasets, something is off
+
+```{r}
+df_ndvi <- (
+  read_csv(
+    file.path(raw_data_dir, "NDVI", "uga-ndvi-subnat-full.csv"),
+    show_col_types = FALSE
+  )
+  %>% mutate(
+    date = as.Date(date, format = "%Y-%m-%d"),
+    district_code = paste0("UG", adm_id),
+    month = lubridate::floor_date(date, "month"),
+    vim = as.numeric(vim),
+    vim_avg = as.numeric(vim_avg),
+    viq = as.numeric(viq)
+  )
+  %>% filter(
+    date >= "2020-01-01"
+  )
+  %>% group_by(
+    district_code,
+    month,
+  )
+  %>% summarise(
+    viq = mean(viq, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% mutate(
+    date = lubridate::ceiling_date(month, "month") - lubridate::days(1)
+  )
+  # %>% merge(
+  #   df_uga_pcodes,
+  #   by = "district_code",
+  #   all.x = TRUE
+  # )
+  %>% select(
+    district_code,
+    date,
+    # vim,      # 10-day NDVI
+    # vim_avg,  # NDVI long-term average
+    viq       # 10 day NDVI anomaly
+  )
+)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 3.5
+min_year <- 2020
+max_year <- max(year(df_ndvi$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+
+(
+  df_ndvi
+  %>% ggplot()
+  + geom_line(
+    aes(
+      x = date,
+      y = viq,
+      color = district_code
+    )
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "inside",
+    legend.position.inside = c(0.8, 0.72),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + labs(
+    x = "Date",
+    y = "NDVI",
+    color = "District",
+  )
+  + guides(
+    color = "none"
+  )
+)
+```
+
+## UTCI
+
+### Raw UTCI
+
+```{r}
+df_utci <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "UTCI",
+      "utci_max_daily_all_countries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+  %>% group_by(
+    district_code = adm_code,
+    district = adm_name,
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% summarise(
+    utci_max_above_32 = sum(utci_max > 32, na.rm = TRUE),
+    utci_max_above_36 = sum(utci_max > 36, na.rm = TRUE),
+    utci_max = max(utci_max, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+### Population weighted UTCI
+
+```{r}
+df_utci_pop_weighted <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "UTCI",
+      "weighted_utci_max_daily_all_countries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+  %>% group_by(
+    district_code = adm_code,
+    district = adm_name,
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% summarise(
+    weighted_utci_max_above_32 = sum(utci_max > 32, na.rm = TRUE),
+    weighted_utci_max_above_36 = sum(utci_max > 36, na.rm = TRUE),
+    weighted_utci_max = max(utci_max, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+### Age population weighted UTCI
+
+```{r}
+df_utci_girl_weighted <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "UTCI",
+      "age_weighted_utci_max_daily_all_countries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+  %>% group_by(
+    district_code = adm_code,
+    district = adm_name,
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% summarise(
+    girl_weighted_utci_max_above_32 = sum(utci_max > 32, na.rm = TRUE),
+    girl_weighted_utci_max_above_36 = sum(utci_max > 36, na.rm = TRUE),
+    girl_weighted_utci_max = max(utci_max, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+## SPEI
+
+### Raw SPEI
+
+```{r}
+df_spei <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "SPEI",
+      "spei_all_countries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+  %>% mutate(
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% rename(
+    district_code = adm_code,
+    district = adm_name
+  )
+  %>% select(-country)
+)
+```
+
+### Population weighted SPEI
+
+```{r}
+df_spei_pop_weighted <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "SPEI",
+      "weighted_spei_all_countries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+  %>% mutate(
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% rename(
+    district_code = adm_code,
+    district = adm_name,
+    pop_weighted_spei = spei
+  )
+  %>% select(-c(country, pop))
+)
+```
+
+### Age population weighted UTCI
+
+```{r}
+df_spei_girl_weighted <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "SPEI",
+      "age_weighted_spei_all_countries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+  %>% mutate(
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% rename(
+    district_code = adm_code,
+    district = adm_name,
+    girl_weighted_spei = spei
+  )
+  %>% select(-c(country, popf_10_19))
+)
+```
+
+## Rainfall
+
+From ClimateServ
+
+### Raw rainfall
+
+```{r}
+df_rain <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "rainfall",
+      "rain_all_countries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+  %>% group_by(
+    district = adm_name,
+    month = lubridate::month(date)
+  )
+  %>% mutate(
+    mean_rainfall = mean(rainfall, na.rm = TRUE),
+    sd_rainfall = sd(rainfall, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% group_by(
+    district_code = adm_code,
+    district,
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% summarise(
+    rainfall_anomalies = sum(rainfall > mean_rainfall + 2 * sd_rainfall, na.rm = TRUE),
+    max_rainfall = max(rainfall, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+### Population weighted rainfall
+
+```{r}
+df_rain_pop_weighted <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "rainfall",
+      "weighted_rain_all_countries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+  %>% group_by(
+    district = adm_name,
+    month = lubridate::month(date)
+  )
+  %>% mutate(
+    mean_rainfall = mean(rainfall, na.rm = TRUE),
+    sd_rainfall = sd(rainfall, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% group_by(
+    district_code = adm_code,
+    district,
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% summarise(
+    pop_weighted_rainfall_anomalies = sum(rainfall > mean_rainfall + 2 * sd_rainfall, na.rm = TRUE),
+    pop_weighted_max_rainfall = max(rainfall, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+### Age population weighted UTCI
+
+```{r}
+df_rain_girl_weighted <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "rainfall",
+      "age_weighted_rain_all_countries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    country == "Uganda"
+  )
+  %>% group_by(
+    district = adm_name,
+    month = lubridate::month(date)
+  )
+  %>% mutate(
+    mean_rainfall = mean(rainfall, na.rm = TRUE),
+    sd_rainfall = sd(rainfall, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% group_by(
+    district_code = adm_code,
+    district,
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% summarise(
+    girl_weighted_rainfall_anomalies = sum(rainfall > mean_rainfall + 2 * sd_rainfall, na.rm = TRUE),
+    girl_weighted_max_rainfall = max(rainfall, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+## Flooding
+
+```{r}
+df_flood <- (
+  read_csv(
+    file.path(
+      proc_data_dir,
+      "flood",
+      "uganda_flood_timeseries.csv"
+    ),
+    show_col_types = FALSE
+  )
+  # %>% select(
+  #   district,
+  #   date,
+  #   flooded_frac
+  # )
+)
+```
+
+## Disasters - EMDAT
+
+Raw data from: https://public.emdat.be/. Cleaned by: - removing disasters with unclear or very widespread location - removing duplicates in location names (i.e. location appearing both as districts and regions) - limited the spatial information to the district level
+
+```{r}
+df_dis_emdat <- (
+  read_csv(
+    file.path(proc_data_dir, "uganda_relevant_disasters_2010_2025_cleaned.csv"),
+    show_col_types = FALSE
+  )
+  %>% filter(
+    !(is.na(start_date) | is.na(end_date) | is.na(location))
+  )
+  %>% mutate(
+    start_date = as.Date.character(start_date, format = "%m/%d/%y"),
+    end_date = as.Date.character(end_date, format = "%m/%d/%y")
+  )
+  %>% arrange(desc(total_affected))
+)
+```
+
+```{r}
+df_dis_emdat_by_day <- (
+  df_dis_emdat
+  %>% filter(
+    !is.na(total_affected),
+    total_affected > 0
+  )
+  %>% select(
+    disno,
+    disaster_type,
+    start_date,
+    end_date,
+    location,
+    total_affected
+  )
+  %>% mutate(
+    location = str_split(location, pattern = ", ")
+  )
+  %>% unnest_longer(
+    col = location
+  )
+  %>% group_by(disno)
+  %>% mutate(
+    n_loc_affected = n()
+  )
+  %>% mutate(
+    duration = as.numeric(end_date - start_date) + 1,
+    total_affected = floor(total_affected / (n_loc_affected * duration)),
+  )
+  %>% group_by(disno, disaster_type, location, total_affected)
+  %>% reframe(
+    date = as.Date(start_date:end_date),
+  )
+  %>% ungroup()
+  %>% select(date, location, total_affected)
+  %>% group_by(location)
+  %>% complete(
+    date = seq(min(df_dis_emdat$start_date), max(df_dis_emdat$end_date), by = "1 day"),
+    fill = list(total_affected = 0)
+  )
+  %>% ungroup()
+  %>% arrange(location, date)
+)
+
+df_dis_emdat_month <- (
+  df_dis_emdat_by_day
+  %>% group_by(date = cut(date, "month"), location)
+  %>% summarise(
+    total_affected = sum(total_affected, na.rm = TRUE),
+    .groups = "drop"
+  )
+  # %>% mutate(
+  #   total_affected = zoo::rollmean(total_affected, k = 30, fill = NA, align = "right"),
+  # )
+  %>% mutate(
+    date = as.Date(date)
+  )
+  %>% ungroup()
+  %>% na.omit()
+)
+```
+
+## Disasters - IOM
+
+Data from: https://data.humdata.org/dataset/uganda-displacement-data-multi-hazard-response-drr-platform-iom-dtm
+
+```{r}
+dis_to_remove <- c(
+  "Transport Related Accidents",
+  "Lightning",
+  "Land Conflicts",
+  "Accident",
+  "Collapsed Structure/Buildings/ Earth.Quarry",
+  "Plane Crash",
+  "Human Epidemics",
+  "Disease",
+  "Cholera",
+  "Other Retrogressive Cultural Practices",
+  "Terrorism",
+  "Boating Accident",
+  "Disease Outbreak (Suspected)",
+  "Public Riots"
+)
+
+df_dis_iom <- (
+  read_excel(
+    file.path(proc_data_dir, "uganda_multihazard_cleaned.xlsx"),
+    sheet = "list_of_events"
+  )
+  %>% rename_with(clean_column_name)
+  %>% mutate(
+    across(where(is.numeric), as.integer),
+    across(
+      c(
+        "what_is_the_level_of_damage_on_crops",
+        "health", 
+        "water_supply", 
+        "sanitation", 
+        "shelter", 
+        "food_assistance", 
+        "nutrition", 
+        "education",
+        "nfi",
+        "protection",
+        "child_protection",
+        "sgbv",
+        "livelihood"
+      ),
+      tolower
+    ),
+    across(
+      c("region", "subregion", "district"),
+      str_to_title
+    ),
+      
+    reported_date = as.Date(reported_date),
+    date = if_else(
+      is.na(date),
+      reported_date,
+      as.Date(date)
+    )
+  )
+  %>% filter(
+    !(type_of_emergency_disaster %in% dis_to_remove),
+    date >= "2022-01-01"
+  )
+  %>% select(
+    date,
+    disaster = type_of_emergency_disaster,
+    region,
+    subregion,
+    district,
+    affected = affected_people_total,
+    homeless,
+    hospitalised,
+    evacuated,
+    households_affected,
+    households_displaced,
+    crops_affected = have_crops_been_affected,
+    crops_damage = what_is_the_level_of_damage_on_crops,
+    business_affected = has_usual_businesslivelihood_of_people_in_this_area_been_affected,
+    prepositioned_stock = are_there_any_prepositioned_stock_at_the_branch_that_can_facilitate_immediate_response,
+    other_actors = are_other_actors_already_taking_response_actions,
+    worsening_situation = is_the_situation_likely_to_get_better_or_worsen,
+    main_need = what_is_the_most_pressing_need,
+    health,
+    water_supply,
+    sanitation,
+    shelter,
+    food_assistance,
+    nutrition,
+    education,
+    nfi,
+    protection,
+    child_protection,
+    sgbv,
+    livelihood
+  )
+)
+```
+
+```{r}
+df_dis_iom
+```
+
+## Violence
+
+```{r}
+df_viol <- load_dhis_viol_data("DHIS2_GBV_Data.xlsx")
+```
+
+# Data processing
+
+## Population
+
+```{r}
+df_pop_comp_distr <- (
+  df_pop
+  %>% merge(
+    df_pop_girls,
+    by = c("district_code", "district"),
+    all.x = TRUE
+  )
+  %>% mutate(
+    frac_girls = popf_10_19 / pop
+  )
+)
+```
+
+```{r}
+df_pop_comp_region <- (
+  df_pop
+  %>% merge(
+    df_pop_girls,
+    by = c("district_code", "district"),
+    all.x = TRUE
+  )
+  %>% mutate(
+    region = case_when(
+      district %in% karamoja_region ~"Karamoja",
+      district %in% elgon_region ~ "Elgon",
+      district %in% rwenzori_region ~ "Rwenzori",
+      .default = "Rest of the country"
+    )
+  )
+  %>% select(region, pop, popf_10_19)
+  %>% group_by(region)
+  %>% summarise(
+    across(everything(), ~ sum(., na.rm = TRUE))
+  )
+  %>% mutate(
+    frac_girls = popf_10_19 / pop
+  )
+)
+```
+
+## Malnutrition
+
+```{r}
+df_maln_all <- (
+  df_maln
+  %>% filter(
+    variable != "Clients with SAM admitted into treatment - Died during treatment",
+    # date < "2025-01-01"
+  )
+  %>% group_by(
+    district,
+    date
+  )
+  %>% summarise(
+    maln_cases = sum(cases, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+## Violence
+
+```{r}
+df_viol_all <- (
+  df_viol
+  %>% filter(
+    variable == "Injuries due to Gender based violence"
+  )
+  %>% group_by(
+    district, 
+    date,
+    sex,
+    age_bracket
+  )
+  %>% summarise(
+    viol_cases = sum(cases, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% pivot_wider(
+    id_cols = c(district, date),
+    names_from = c(sex, age_bracket),
+    values_from = viol_cases,
+    names_prefix = "viol_",
+    names_sep = "_"
+  )
+  %>% mutate(
+    viol_cases = rowSums(across(-c(district, date)), na.rm = TRUE)
+  )
+)
+```
+
+## Combine malnutrition and violence
+
+### By district
+
+```{r}
+df_health_distr <- (
+  df_maln_all
+  %>% merge(
+    df_viol_all,
+    by = c("district", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_pop %>% select(-district_code),
+    by = "district",
+    all.x = TRUE
+  )
+  # %>% filter(date >= "2020-01-31")
+  # %>% mutate(
+  #   maln_cases_per_1000 = 1000 * maln_cases / pop,
+  #   viol_cases_per_1000 = 1000 * viol_cases / pop
+  # )
+  %>% pivot_longer(
+    cols = -c(district, pop, date),
+    names_to = "variable",
+    values_to = "value"
+  )
+  %>% mutate(
+    value_per_1000 = 1000 * value / pop
+  )
+  %>% group_by(district, variable)
+  %>% mutate(
+    mean_value = mean(value, na.rm = TRUE),
+    sd_value = sd(value, na.rm = TRUE),
+    mean_value_per_1000 = mean(value_per_1000, na.rm = TRUE),
+    sd_value_per_1000 = sd(value_per_1000, na.rm = TRUE)
+  )
+  %>% ungroup()
+  # %>% mutate(
+  #   dev_value = if_else(
+  #     sd_value > 0,
+  #     (value - mean_value),
+  #     0
+  #   ),
+  #   dev_value_per_1000 = if_else(
+  #     sd_value_per_1000 > 0,
+  #     (value_per_1000 - mean_value_per_1000),
+  #     0
+  #   )
+  # )
+  %>% mutate(
+    dev_value = value - mean_value,
+    dev_value_per_1000 = value_per_1000 - mean_value_per_1000
+  )
+  %>% select(
+    -c(pop, mean_value, sd_value, mean_value_per_1000, sd_value_per_1000)
+  )
+  %>% pivot_wider(
+    id_cols = c(district, date),
+    names_from = "variable",
+    values_from = c(value, dev_value, value_per_1000, dev_value_per_1000)
+  )
+)
+```
+
+### By region
+
+```{r}
+df_health_reg <- (
+  df_maln_all
+  %>% merge(
+    df_viol_all,
+    by = c("district", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_pop %>% select(-district_code),
+    by = "district",
+    all.x = TRUE
+  )
+  %>% mutate(
+    region = case_when(
+      district %in% karamoja_region ~"Karamoja",
+      district %in% elgon_region ~ "Elgon",
+      district %in% rwenzori_region ~ "Rwenzori",
+      .default = "Rest of the country"
+    )
+  )
+  %>% select(-district)
+  %>% group_by(region, date)
+  %>% summarise(
+    across(everything(), ~ sum(., na.rm = TRUE)),
+    .groups = "drop"
+  )
+  %>% pivot_longer(
+    cols = -c(region, pop, date),
+    names_to = "variable",
+    values_to = "value"
+  )
+  %>% mutate(
+    value_per_1000 = 1000 * value / pop
+  )
+  %>% group_by(region, variable)
+  %>% mutate(
+    mean_value = mean(value, na.rm = TRUE),
+    sd_value = sd(value, na.rm = TRUE),
+    mean_value_per_1000 = mean(value_per_1000, na.rm = TRUE),
+    sd_value_per_1000 = sd(value_per_1000, na.rm = TRUE)
+  )
+  %>% ungroup()
+  %>% mutate(
+    dev_value = value - mean_value,
+    # dev_value = if_else(
+    #   sd_value > 0,
+    #   (value - mean_value) / sd_value,
+    #   0
+    # ),
+    dev_value_per_1000 = value_per_1000 - mean_value_per_1000
+    # dev_value_per_1000 = if_else(
+    #   sd_value_per_1000 > 0,
+    #   (value_per_1000 - mean_value_per_1000) / sd_value_per_1000,
+    #   0
+    # )
+  )
+  %>% select(
+    -c(pop, mean_value, sd_value, mean_value_per_1000, sd_value_per_1000)
+  )
+  %>% pivot_wider(
+    id_cols = c(region, date),
+    names_from = "variable",
+    values_from = c(value, dev_value, value_per_1000, dev_value_per_1000)
+  )
+)
+```
+
+```{r}
+colSums(is.na(df_health_reg))
+```
+
+## Combine climate variables
+
+```{r}
+df_clim <- (
+  df_utci
+  %>% merge(
+    df_utci_pop_weighted %>% select(-district),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_utci_girl_weighted %>% select(-district),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_spei %>% select(-district),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_spei_pop_weighted %>% select(-district),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_spei_girl_weighted %>% select(-district),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_rain %>% select(-district),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_rain_pop_weighted %>% select(-district),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_rain_girl_weighted %>% select(-district),
+    by = c("district_code", "date"),
+    all.x = TRUE
+  )
+  %>% merge(
+    df_flood,
+    by = c("district", "date"),
+    all.x = TRUE
+  )
+  # %>% merge(
+  #   df_pop,
+  #   by = "district_code",
+  #   all.x = TRUE
+  # )
+  %>% merge(
+    sf_uga %>% select(district_code),
+    by = "district_code",
+    all.x = TRUE
+  )
+  %>% mutate(
+    # district = case_match(
+    #   district,
+    #   "Kassnda" ~ "Kassanda",
+    #   "Madi Okollo" ~ "Madi-Okollo",
+    #   "Namutunmba" ~ "Namutumba",
+    #   .default = district
+    # ),
+    district_area = unclass(st_area(geometry)) / 1E6,
+    max_rainfall_density = max_rainfall / district_area,
+    pop_weighted_max_rainfall_density = pop_weighted_max_rainfall / district_area,
+    girl_weighted_max_rainfall_density = girl_weighted_max_rainfall / district_area
+  )
+  %>% select(-c(district_code, district_area, geometry))
+)
+```
+
+```{r}
+colSums(is.na(df_clim))
+```
+
+```{r}
+(
+  df_clim
+  %>% filter(is.na(rainfall))
+)
+```
+
+## Calculate deviation from monthly mean by district
+
+```{r}
+df_clim_distr_month <- (
+  df_clim
+  %>% mutate(
+    month = lubridate::month(date, label = TRUE, abbr = TRUE)
+  )
+  %>% pivot_longer(
+    cols = -c(district, date, month),
+    names_to = "variable",
+    values_to = "value"
+  )
+  %>% group_by(district, variable, month)
+  %>% mutate(
+    mean_value = mean(value, na.rm = TRUE),
+  )
+  %>% ungroup()
+  %>% mutate(
+    dev_value = (value - mean_value)
+  )
+  %>% select(-month, mean_value)
+  %>% pivot_wider(
+    id_cols = c(district, date),
+    names_from = "variable",
+    values_from = c(value, dev_value)
+  )
+)
+```
+
+## Calculate deviation from monthly mean by region
+
+```{r}
+df_clim_reg_month <- (
+  df_clim
+  %>% as.data.frame()
+  %>% mutate(
+    region = case_when(
+      district %in% karamoja_region ~"Karamoja",
+      district %in% elgon_region ~ "Elgon",
+      district %in% rwenzori_region ~ "Rwenzori",
+      .default = "Rest of the country"
+    )
+  )
+  %>% group_by(region, date)
+  %>% summarise(
+    across(-c(district), ~ mean(., na.rm = TRUE)),
+    .groups = "drop"
+  )
+  %>% pivot_longer(
+    cols = -c(region, date),
+    names_to = "variable",
+    values_to = "value"
+  )
+  %>% mutate(
+    month = lubridate::month(date, label = TRUE, abbr = TRUE)
+  )
+  %>% group_by(region, month, variable)
+  %>% mutate(
+    mean_value = mean(value, na.rm = TRUE),
+  )
+  %>% ungroup()
+  %>% mutate(
+    dev_value = (value - mean_value)
+  )
+  %>% select(-month)
+  %>% pivot_wider(
+    id_cols = c(region, date),
+    names_from = "variable",
+    values_from = c(value, dev_value)
+  )
+)
+```
+
+## Combine all
+
+### By district
+
+```{r}
+df_distr <- (
+  df_health_distr
+  %>% merge(
+    df_clim_distr_month,
+    by = c("district", "date"),
+    all.x = TRUE
+  )
+  %>% pivot_longer(
+    cols = -c(district, date),
+    names_to = "variable",
+    values_to = "value"
+  )
+)
+```
+
+### By region
+
+```{r}
+df_reg <- (
+  df_health_reg
+  %>% merge(
+    df_clim_reg_month,
+    by = c("region", "date"),
+    all.x = TRUE
+  )
+  %>% pivot_longer(
+    cols = -c(region, date),
+    names_to = "variable",
+    values_to = "value"
+  )
+)
+```
+
+# Viz
+
+## Locations
+
+### Disaster locations
+
+```{r}
+#| fig-width: 5
+#| fig-height: 5
+(
+  sf_uga
+  %>% mutate(
+    region = case_when(
+      district %in% karamoja_region ~"Karamoja",
+      district %in% elgon_region ~ "Elgon",
+      district %in% rwenzori_region ~ "Rwenzori"
+    )
+  )
+  %>% mutate(
+    region = fct_relevel(region, "Karamoja", "Elgon", "Rwenzori")
+  )
+  %>% ggplot()
+  + geom_sf(
+    aes(fill = region)
+  )
+  + scale_fill_manual(
+    values = c("Karamoja" = "#dc7726", "Elgon" = "#ecc046", "Rwenzori" = "#35A29F"),
+    na.value = "whitesmoke",
+    na.translate = FALSE
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.position = "right",
+    legend.direction = "vertical",
+    legend.key.spacing.y = unit(3, "pt"),
+    legend.margin = margin(0, 0, 0, 0, "pt")
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "affected_locations.png",
+  unit = "in"
+)
+```
+
+## Disasters
+
+### EM-DAT data
+
+```{r}
+#| fig-width: 6
+#| fig-height: 3.5
+
+min_year <- 2020
+max_year <- max(year(df_dis_emdat_month$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+
+(
+  df_dis_emdat_month
+  %>% filter(date >= "2020-01-01")
+  %>% mutate(
+    region = case_when(
+      location %in% karamoja_region ~"Karamoja",
+      location %in% elgon_region ~ "Elgon",
+      location %in% rwenzori_region ~ "Rwenzori",
+      .default = "Rest of the country"
+    )
+  )
+  %>% mutate(
+    region = fct_relevel(region, "Karamoja", "Elgon", "Rwenzori", "Rest of the country"),
+  )
+  %>% group_by(date, region)
+  %>% summarise(
+    total_affected = sum(total_affected, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ggplot()
+  + geom_line(
+    aes(x = date, y = total_affected, color = region, linetype = region),
+    linewidth = 1.2
+  )
+  + scale_color_manual(
+    values = c("Karamoja" = col_palette[1], "Elgon" = col_palette[3], "Rwenzori" = col_palette[8], "Rest of the country" = "black"),
+    na.value = "whitesmoke",
+    na.translate = FALSE
+  )
+  + scale_linetype_manual(
+    values = c("Karamoja" = "solid", "Elgon" = "solid", "Rwenzori" = "solid", "Rest of the country" = "dashed"),
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "inside",
+    legend.position.inside = c(0.8, 0.72),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + labs(
+    x = "Date",
+    y = "Count",
+    color = "Region",
+    title = "Monthly number of people affected by disasters"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+ggsave(
+  path = fig_dir,
+  filename = "disaster_numbers.png"
+)
+```
+
+```{r}
+(
+  df_dis_emdat
+  %>% filter(
+    start_date >= "2022-01-01",
+    end_date <= "2023-07-01"
+  )
+  %>% arrange(desc(total_deaths))
+)
+```
+
+### IOM Data
+
+```{r}
+df_dis_iom$disaster %>% unique()
+```
+
+#### People affected per disaster and riks cluster
+
+```{r}
+df_dis_iom_by_disaster_and_priority <- (
+  df_dis_iom
+  %>% mutate(
+    region = case_when(
+      district %in% karamoja_region ~"Karamoja",
+      district %in% elgon_region ~ "Elgon",
+      district %in% rwenzori_region ~ "Rwenzori",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      .default = "Rest of the country"
+    ),
+    disaster = case_when(
+      disaster %in% c("Floods", "Floods and mudslides", "Landslides and Mudslides") ~ "Floods & Mudslides",
+      disaster %in% c("Drought", "Drought and Famine", "drought/famine", "Famine / Food Insecurity") ~ "Droughts",
+      disaster %in% c("Heavy Storms/ Hailstorms", "EVD (Heavy Storms/ Hailstorms)", "Heavy winds and rains") ~ "Storms",
+      disaster %in% c("Fires", "EVD (Fires)", "Fire", "fire") ~ "Fires"
+    ),
+    priority = case_when(
+      (
+        str_detect(child_protection, "medium") 
+        | str_detect(child_protection, "high")
+        & !(
+          str_detect(sgbv, "medium")
+          | str_detect(sgbv, "high")
+          )
+      ) ~ "Child Protection",
+      (
+        str_detect(sgbv, "medium") 
+        | str_detect(sgbv, "high")
+        & !(
+          str_detect(child_protection, "medium")
+          | str_detect(child_protection, "high")
+          )
+      )~ "SGBV",
+      (
+        str_detect(sgbv, "medium") 
+        | str_detect(sgbv, "high")
+        & (
+          str_detect(child_protection, "medium")
+          | str_detect(child_protection, "high")
+          )
+      )~ "Child Protection & SGBV",
+    ),
+    disaster = fct_relevel(disaster, c("Floods & Mudslides", "Storms", "Fires", "Droughts")),
+    priority = fct_relevel(priority, c("Child Protection", "SGBV", "Child Protection & SGBV"))
+  )
+  %>% filter(
+    !is.na(priority),
+    !is.na(disaster)
+  )
+)
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 3.5
+
+(
+  df_dis_iom_by_disaster_and_priority
+  %>% group_by(disaster, priority)
+  %>% summarise(
+    affected = sum(affected, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ggplot()
+  + geom_col(
+    aes(x = disaster, y = affected, fill = priority),
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    axis.title.y = element_text(size = 16),
+    axis.title.x = element_blank(),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "inside",
+    legend.position.inside = c(0.72, 0.72),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_fill_manual(
+    values = c("Child Protection" = "#0292b7", "SGBV" = "#ecc046", "Child Protection & SGBV" = "#dc7726")
+  )
+  + labs(
+    # y = "none",
+    y = "Counts",
+    fill = "Response Priority",
+    title = "People affected per disaster and risk cluster",
+    subtitle = "Medium or high response priority, Jan 2023 - May 2025"
+  )
+)
+
+ggsave(
+  path = fig_dir, 
+  filename = "affected_by_disaster_and_risk.png"
+)
+```
+
+#### People affected per disaster and crop failure
+
+```{r}
+df_dis_iom_by_disaster_and_crop <- (
+  df_dis_iom
+  %>% mutate(
+    disaster = case_when(
+      disaster %in% c("Floods", "Floods and mudslides", "Landslides and Mudslides") ~ "Floods & Mudslides",
+      disaster %in% c("Drought", "Drought and Famine", "drought/famine", "Famine / Food Insecurity") ~ "Droughts",
+      disaster %in% c("Heavy Storms/ Hailstorms", "EVD (Heavy Storms/ Hailstorms)", "Heavy winds and rains") ~ "Storms",
+      disaster %in% c("Fires", "EVD (Fires)", "Fire", "fire") ~ "Fires"
+    ),
+    crops_damage = case_when(
+      crops_damage %in% c("low", "40 per cent during dry season", "45 percent")  ~ "Low",
+      crops_damage %in% c("medium", "mdium", "50 percent its was dry season", "50 percent it was dry season", "60 percent") ~ "Medium",
+      crops_damage == "high" ~ "High",
+    ),
+    disaster = fct_relevel(disaster, c("Floods & Mudslides", "Storms", "Fires", "Droughts")),
+    crops_damage = fct_relevel(crops_damage, c("High", "Medium", "Low"))
+  )
+  %>% filter(
+    !is.na(disaster),
+    !is.na(crops_damage)
+  )
+)
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 3.5
+
+(
+  df_dis_iom_by_disaster_and_crop
+  %>% group_by(disaster, crops_damage)
+  %>% summarise(
+    affected = sum(affected, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ggplot()
+  + geom_col(
+    aes(x = disaster, y = affected, fill = crops_damage),
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    axis.title.y = element_text(size = 16),
+    axis.title.x = element_blank(),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "inside",
+    legend.position.inside = c(0.72, 0.72),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_fill_manual(
+    values = c("Low" = "#0292b7", "Medium" = "#ecc046", "High" = "#dc7726")
+  )
+  + labs(
+    # y = "none",
+    y = "Counts",
+    fill = "Crops Damage",
+    title = "People affected per disaster and crops damage level",
+    subtitle = "Jan 2023 - May 2025"
+  )
+)
+
+ggsave(
+  path = fig_dir, 
+  filename = "affected_by_disaster_and_crop.png"
+)
+```
+
+#### People affected by region
+
+```{r}
+df_dis_iom_high_priority <- (
+  df_dis_iom
+  %>% filter(
+    str_detect(child_protection, "medium")
+    | str_detect(child_protection, "high")
+    | str_detect(sgbv, "medium")
+    | str_detect(sgbv, "high")
+  )
+  %>% mutate(
+    region = case_when(
+      district %in% karamoja_region ~"Karamoja",
+      district %in% elgon_region ~ "Elgon",
+      district %in% rwenzori_region ~ "Rwenzori",
+      district %in% teso_region ~ "Teso",
+      district %in% west_nile_region ~ "West Nile",
+      .default = "Rest of the country"
+    )
+  )
+  %>% mutate(
+    region = fct_relevel(region, "Karamoja", "Elgon", "Teso", "Rwenzori", "Rest of the country"),
+  )
+)
+```
+
+```{r}
+#| fig-width: 6
+#| fig-height: 3.5
+
+min_year <- min(year(df_dis_iom_high_priority$date))
+max_year <- max(year(df_dis_iom_high_priority$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+
+
+(
+  df_dis_iom_high_priority
+  %>% select(date, region, affected)
+  %>% group_by(region)
+  %>% complete(
+    date = seq(min(df_dis_iom_high_priority$date), max(df_dis_iom_high_priority$date), by = "1 day"),
+    fill = list(affected = 0)
+  )
+  %>% ungroup()
+  %>% group_by(date = cut(date, "month"), region)
+  %>% summarise(
+    affected = sum(affected, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% mutate(
+    date = as.Date(date)
+  )
+  %>% ggplot()
+  + geom_line(
+    aes(x = date, y = affected, color = region, linetype = region),
+    linewidth = 1.2
+  )
+  + scale_color_manual(
+    values = c("Karamoja" = col_palette[1], "Elgon" = col_palette[3], "Teso" = col_palette[5], "Rwenzori" = col_palette[8], "Rest of the country" = "black"),
+    na.value = "whitesmoke",
+    na.translate = FALSE
+  )
+  + scale_linetype_manual(
+    values = c("Karamoja" = "solid", "Elgon" = "solid", "Teso" = "solid", "Rwenzori" = "solid", "Rest of the country" = "dashed"),
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "inside",
+    legend.position.inside = c(0.8, 0.72),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + labs(
+    x = "Date",
+    y = "Count",
+    color = "Region",
+    title = "Monthly number of people affected by disasters"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+
+  
+```
+
+```{r}
+(
+  df_dis_iom_high_priority
+  %>% filter(
+    date >= "2023-09-01",
+    date <= "2024-01-01"
+  )
+  %>% arrange(desc(affected))
+)
+```
+
+## Climate
+
+### UTCI
+
+```{r}
+#| fig-width: 6
+#| fig-height: 4.5
+
+min_year <- min(year(df_reg$date))
+max_year <- max(year(df_reg$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+(
+  df_reg
+  %>% filter(
+    variable == "dev_value_weighted_utci_max_above_32"
+  )
+  # %>% filter(
+  #   region != "Rwenzori"
+  # )
+  %>% mutate(
+    region = fct_relevel(
+      region,
+      "Karamoja",
+      "Elgon",
+      "Rwenzori",
+      "Rest of the country"
+    )
+  )
+  %>% ggplot(
+    aes(x = date, y = value, color = region, linetype = region)
+  )
+  + geom_line(linewidth = 1.2)
+  + scale_color_manual(
+    values = c(
+      "Karamoja" = col_palette[1],
+      "Elgon" = col_palette[3],
+      "Rwenzori" = col_palette[8],
+      "Rest of the country" = "black"
+    )
+  )
+  + scale_linetype_manual(
+    values = c("Karamoja" = "solid", "Elgon" = "solid", "Rwenzori" = "solid", "Rest of the country" = "dashed"),
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "top",
+    legend.direction = "vertical",
+    legend.justification = "left",
+    # legend.position = "inside",
+    # legend.position.inside = c(0.8, 0.72),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "# days above heat stress\n(dev. from regional mean)",
+    color = "Region"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+ggsave(file.path(fig_dir, "utci_over_time_by_region.png"))
+```
+
+```{r}
+# Video parameters
+video_start_date <- as.Date("2024-04-30")   
+n_frames        <- 60                   
+step            <- 1                      
+fps             <- 2                   
+png_width       <- 5                     
+png_height      <- 5
+png_dpi         <- 300
+```
+
+```{r}
+power <- 4
+square_trans <- trans_new(
+  name = "square",
+  transform = function(x) x^power,
+  inverse   = function(x) x^(-power)
+)
+```
+
+```{r}
+xmin <- 29.45
+xmax <- 35.15
+ymin <- -1.59
+ymax <- 4.32
+utci_dates <- sapply(terra::time(rast_utci_2024), function(x) str_split_i(x, " ", 1))
+start_idx <- which(utci_dates >= video_start_date)[1]
+utci_lyrs <- terra::nlyr(rast_utci_2024)
+video_idxs <- seq(start_idx, by = step, length.out = n_frames)
+if (max(video_idxs) > utci_lyrs) {
+  warning(
+    sprintf(
+      "Requested frames exceed available layers. Reducing n_frames from %d to %d.",
+      n_frames, 
+      sum(video_idxs <= utci_lyrs)
+    )
+  )
+  video_idxs <- video_idxs[video_idxs <= utci_lyrs]
+  n_frames <- length(video_idxs)
+}
+video_dates <- utci_dates[video_idxs]
+sel_rast_utci <- (
+  rast_utci_2024[[video_idxs]]
+  %>% terra::crop(terra::ext(xmin, xmax, ymin, ymax))
+)
+g <- terra::global(sel_rast_utci, fun = c("min", "max"), na.rm = TRUE)
+min_vals <- g[, "min"]
+max_vals <- g[, "max"]
+min_val <- min(min_vals, na.rm = TRUE)
+max_val <- max(max_vals, na.rm = TRUE)
+
+fill_scale_utci <- scale_fill_paletteer_c(
+  "ggthemes::Orange-Blue-White Diverging",
+  na.value = "white",
+  direction = -1,
+  limits = c(min_val, max_val),
+)
+```
+
+```{r}
+utci_video_dir <- file.path(video_dir, "UTCI_frames")
+dir.create(utci_video_dir, showWarnings = FALSE)
+unlink(paste0(utci_video_dir, "/*"))
+
+for (i in seq_along(video_idxs)) {
+
+  data_to_plot <- sel_rast_utci[[i]]
+  names(data_to_plot) <- "value"
+  
+  p <- (
+    ggplot()
+    + geom_spatraster(
+      data = data_to_plot,
+      mapping = aes(fill = value)
+    )
+    + fill_scale_utci
+    + geom_sf(
+      data = sf_uga,
+      fill = NA,
+      color = "black",
+      # size = 0.3
+    )
+    + coord_sf(
+      xlim = c(xmin + 0.45, xmax - 0.3),
+      ylim = c(ymin + 0.45, ymax - 0.3)
+    )
+    + theme(
+      # panel.background = element_blank(),
+      panel.background = element_rect(fill = "white", color = "white"),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank(),
+      # plot.background = element_blank(),
+      plot.background = element_rect(fill = "white", color = "white"),
+      axis.title = element_blank(),
+      axis.ticks = element_blank(),
+      axis.text = element_blank(),
+      plot.title = element_text(size = 20, hjust = 0.5),
+      plot.subtitle = element_text(size = 18, hjust = 0.5),
+      # legend.position = "none"
+      legend.key.height = unit(50, "pt"),
+      legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+      legend.text = element_text(size = 16),
+      legend.background = element_blank(),
+      legend.title.position = "right",
+    )
+    + labs(
+      title = "Heat stress",
+      subtitle = video_dates[i],
+      fill = "UTCI index"
+    )
+  )
+  
+  ggsave(
+    file.path(
+      utci_video_dir,
+      sprintf("frame_%03d.png", i)
+    ),
+    plot = p,
+    width = 5,
+    height = 5, 
+    dpi = png_dpi
+  )
+}
+```
+
+```{r}
+img_list <- list.files(utci_video_dir, pattern = "^frame_\\d+\\.png$", full.names = TRUE)
+img_list <- img_list[order(img_list)]
+video_path <- file.path(utci_video_dir, "utci_UGA.gif")
+
+message("Building GIF...")
+images <- magick::image_read(img_list)
+animated_gif <- magick::image_animate(images, fps = fps, dispose = "previous")
+magick::image_write(animated_gif, path = video_path)
+message("Saved GIF to: ", video_path)
+```
+
+### SPEI
+
+```{r}
+#| fig-width: 6
+#| fig-height: 4.5
+
+min_year <- min(year(df_reg$date))
+max_year <- max(year(df_reg$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+(
+  df_reg
+  %>% filter(
+    variable == "dev_value_pop_weighted_spei"
+  )
+  # %>% filter(
+  #   region != "Rwenzori"
+  # )
+  %>% mutate(
+    region = fct_relevel(
+      region,
+      "Karamoja",
+      "Elgon",
+      "Rwenzori",
+      "Rest of the country"
+    )
+  )
+  %>% ggplot(
+    aes(x = date, y = value, color = region, linetype = region)
+  )
+  + geom_line(linewidth = 1.2)
+  + scale_color_manual(
+    values = c(
+      "Karamoja" = col_palette[1],
+      "Elgon" = col_palette[3],
+      "Rwenzori" = col_palette[8],
+      "Rest of the country" = "black"
+    )
+  )
+  + scale_linetype_manual(
+    values = c("Karamoja" = "solid", "Elgon" = "solid", "Rwenzori" = "solid", "Rest of the country" = "dashed"),
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "top",
+    legend.direction = "vertical",
+    legend.justification = "left",
+    # legend.position = "inside",
+    # legend.position.inside = c(0.8, 0.72),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "SPEI \n(dev. from regional mean)",
+    color = "Region"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+ggsave(file.path(fig_dir, "spei_over_time_by_region.png"))
+```
+
+```{r}
+(
+  df_reg
+  %>% filter(
+    region == "Karamoja", 
+    date > "2020-01-01"
+  )
+  %>% ggplot()
+  + geom_line(
+    aes(
+      x = date,
+      # y = dev_value_utci_days_above_32_daily_max,
+      y = dev_value_spei,
+      color = region
+    )
+  )
+)
+    
+```
+
+### Rainfall
+
+```{r}
+# Video parameters
+video_start_date <- as.Date("2024-11-01")   
+n_frames        <- 60                   
+step            <- 1                      
+fps             <- 2                   
+png_width       <- 5                     
+png_height      <- 5
+png_dpi         <- 300
+```
+
+```{r}
+xmin <- 29.45
+xmax <- 35.15
+ymin <- -1.59
+ymax <- 4.32
+rain_dates <- terra::time(rast_rain)
+start_idx <- which(rain_dates >= video_start_date)[1]
+rain_lyrs <- terra::nlyr(rast_rain)
+video_idxs <- seq(start_idx, by = step, length.out = n_frames)
+if (max(video_idxs) > rain_lyrs) {
+  warning(
+    sprintf(
+      "Requested frames exceed available layers. Reducing n_frames from %d to %d.",
+      n_frames, 
+      sum(video_idxs <= rain_lyrs)
+    )
+  )
+  video_idxs <- video_idxs[video_idxs <= rain_lyrs]
+  n_frames <- length(video_idxs)
+}
+video_dates <- rain_dates[video_idxs]
+sel_rast_rain <- (
+  rast_rain[[video_idxs]]
+  %>% terra::crop(terra::ext(xmin, xmax, ymin, ymax))
+)
+g <- terra::global(sel_rast_rain, fun = c("min", "max"), na.rm = TRUE)
+min_vals <- g[, "min"]
+max_vals <- g[, "max"]
+min_val <- min(min_vals, na.rm = TRUE)
+max_val <- max(max_vals, na.rm = TRUE)
+
+fill_scale_rain <- scale_fill_paletteer_c(
+  "scico::oslo",
+  na.value = "transparent",
+  direction = -1,
+  limits = c(min_val, max_val),
+  # transform = "sqrt"
+)
+```
+
+```{r}
+rain_video_dir <- file.path(video_dir, "rain_frames")
+dir.create(rain_video_dir, showWarnings = FALSE)
+unlink(paste0(rain_video_dir, "/*"))
+
+for (i in seq_along(video_idxs)) {
+
+  data_to_plot <- sel_rast_rain[[i]]
+  names(data_to_plot) <- "value"
+  
+  p <- (
+    ggplot()
+    + geom_spatraster(
+      data = data_to_plot,
+      mapping = aes(fill = value)
+    )
+    + fill_scale
+    + geom_sf(
+      data = sf_uga,
+      fill = NA,
+      color = "black",
+      # size = 0.3
+    )
+    + coord_sf(
+      xlim = c(xmin + 0.45, xmax - 0.3),
+      ylim = c(ymin + 0.45, ymax - 0.3)
+    )
+    + theme(
+      panel.background = element_blank(),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank(),
+      plot.background = element_blank(),
+      axis.title = element_blank(),
+      axis.ticks = element_blank(),
+      axis.text = element_blank(),
+      plot.title = element_text(size = 20, hjust = 0.5),
+      plot.subtitle = element_text(size = 18, hjust = 0.5),
+      # legend.position = "none"
+      legend.key.height = unit(50, "pt"),
+      legend.title = element_text(size = 18, angle = 90, hjust = 0.5),
+      legend.text = element_text(size = 16),
+      legend.background = element_blank(),
+      legend.title.position = "right",
+    )
+    + labs(
+      title = "Daily Precipation",
+      subtitle = video_dates[i],
+      fill = "Rainfall (mm)"
+    )
+  )
+  
+  ggsave(
+    file.path(
+      rain_video_dir,
+      sprintf("frame_%03d.png", i)
+    ),
+    plot = p,
+    width = 5,
+    height = 5, 
+    dpi = png_dpi
+  )
+}
+```
+
+```{r}
+img_list <- list.files(rain_video_dir, pattern = "^frame_\\d+\\.png$", full.names = TRUE)
+img_list <- img_list[order(img_list)]
+video_path <- file.path(rain_video_dir, "rainfall_UGA.gif")
+
+message("Building GIF...")
+images <- magick::image_read(img_list)
+animated_gif <- magick::image_animate(images, fps = fps, dispose = "previous")
+magick::image_write(animated_gif, path = video_path)
+message("Saved GIF to: ", video_path)
+```
+
+## Malnutrition
+
+```{r}
+#| fig-width: 6
+#| fig-height: 5
+
+min_year <- min(year(df_reg$date))
+max_year <- max(year(df_reg$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+(
+  df_reg
+  %>% filter(
+    variable == "value_per_1000_maln_cases"
+  )
+  # %>% filter(
+  #   region != "Rwenzori"
+  # )
+  %>% mutate(
+    region = fct_relevel(
+      region,
+      "Karamoja",
+      "Elgon",
+      "Rwenzori",
+      "Rest of the country"
+    )
+  )
+  %>% ggplot(
+    aes(x = date, y = value, color = region, linetype = region)
+  )
+  + geom_line(linewidth = 1.2)
+  + scale_color_manual(
+    values = c(
+      "Karamoja" = col_palette[1],
+      "Elgon" = col_palette[3],
+      "Rwenzori" = col_palette[8],
+      "Rest of the country" = "black"
+    )
+  )
+  + scale_linetype_manual(
+    values = c("Karamoja" = "solid", "Elgon" = "solid", "Rwenzori" = "solid", "Rest of the country" = "dashed"),
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    # limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + scale_y_continuous(
+    breaks = c(-0.1, 0.0, 0.1),
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "top",
+    legend.direction = "vertical",
+    legend.justification = "left",
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Cases per 1000 people\n(dev. from regional mean)",
+    color = "Region"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+ggsave(file.path(fig_dir, "maln_cases_over_time_by_region.png"))
+```
+
+## Violence
+
+```{r}
+#| fig-width: 6
+#| fig-height: 5
+
+min_year <- min(year(df_reg$date))
+max_year <- max(year(df_reg$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+(
+  df_reg
+  %>% filter(
+    variable == "dev_value_per_1000_viol_cases"
+  )
+  # %>% filter(
+  #   region != "Rwenzori"
+  # )
+  %>% mutate(
+    region = fct_relevel(
+      region,
+      "Karamoja",
+      "Elgon",
+      "Rwenzori",
+      "Rest of the country"
+    )
+  )
+  %>% ggplot(
+    aes(x = date, y = value, color = region, linetype = region)
+  )
+  + geom_line(linewidth = 1.2)
+  + scale_color_manual(
+    values = c(
+      "Karamoja" = col_palette[1],
+      "Elgon" = col_palette[3],
+      "Rwenzori" = col_palette[8],
+      "Rest of the country" = "black"
+    )
+  )
+  + scale_linetype_manual(
+    values = c("Karamoja" = "solid", "Elgon" = "solid", "Rwenzori" = "solid", "Rest of the country" = "dashed"),
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    # limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + scale_y_continuous(
+    breaks = c(-0.1, 0.0, 0.1),
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "top",
+    legend.direction = "vertical",
+    legend.justification = "left",
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Cases per 1000 people\n(dev. from regional mean)",
+    color = "Region"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+ggsave(file.path(fig_dir, "viol_cases_over_time_by_region.png"))
+```
+
+## Climate VS Violence
+
+```{r}
+df_distr_month_summary <- (
+  # df_clim_viol_distr
+  df_distr
+  %>% filter(
+    variable %in% c(
+      "value_girl_weighted_utci_max_above_32",
+      "value_girl_weighted_spei",
+      "value_girl_weighted_max_rainfall",
+      "value_per_1000_maln_cases",
+      "value_per_1000_viol_cases"
+    )
+  )
+  %>% group_by(month = lubridate::month(date, label = TRUE, abbr = TRUE), variable)
+  %>% summarise(
+    value = mean(value, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+  %>% group_by(variable)
+  %>% mutate(
+    dev_value = value - mean(value)
+  )
+  %>% ungroup()
+)
+```
+
+```{r}
+#| fig-width: 6.5
+#| fig-height: 8.5
+
+(
+  df_distr_month_summary
+  %>% mutate(
+    month = as.factor(month),
+    variable = fct_relevel(
+      variable, 
+      "value_girl_weighted_max_rainfall",
+      "value_girl_weighted_spei",
+      "value_girl_weighted_utci_max_above_32",
+      "value_per_1000_maln_cases",
+      "value_per_1000_viol_cases"
+    )
+  )
+  %>% ggplot(aes(x = month, y = dev_value, fill = variable))
+  + geom_col()
+  + facet_wrap(
+    ~ variable,
+    ncol = 1,
+    scales = "free_y",
+    labeller = as_labeller(c(
+      "value_per_1000_viol_cases" = "Viol. per 1000",
+      "value_per_1000_maln_cases" = "Maln. per 1000",
+      "value_girl_weighted_utci_max_above_32" = "UTCI",
+      "value_girl_weighted_spei" = "SPEI",
+      "value_girl_weighted_max_rainfall" = "Rainfall"
+    )),
+    strip.position = "left"
+  )
+  + scale_fill_manual(
+    values = c(
+      "value_per_1000_viol_cases" = col_palette[1],
+      "value_per_1000_maln_cases" = col_palette[2],
+      "value_girl_weighted_utci_max_above_32" = col_palette[4],
+      "value_girl_weighted_spei" = col_palette[6],
+      "value_girl_weighted_max_rainfall" = col_palette[8]
+    )
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    panel.spacing = unit(-1, "pt"),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size= 16),
+    strip.placement = "outside",
+    axis.title.x = element_text(size = 16),
+    axis.title.y = element_blank(),
+    axis.text.y = element_blank(),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.8, 0.72),
+  )
+  + guides(
+    fill = "none"
+  )
+  + labs(
+    x = "Month",
+  )
+)
+
+ggsave(
+  file.path(fig_dir, "viol_clim_month_comp.png")
+)
+```
+
+```{r}
+cor(
+  df_distr_month_summary %>% filter(variable == "value_per_1000_viol_cases") %>% pull(dev_value),
+  df_distr_month_summary %>% filter(variable == "value_girl_weighted_utci_max_above_32") %>% pull(dev_value)
+)
+```
+
+```{r}
+cor(
+  df_distr_month_summary %>% filter(variable == "value_per_1000_viol_cases") %>% pull(dev_value),
+  -(df_distr_month_summary %>% filter(variable == "value_girl_weighted_spei") %>% pull(dev_value))
+)
+```
+
+```{r}
+cor(
+  df_distr_month_summary %>% filter(variable == "value_per_1000_viol_cases") %>% pull(dev_value),
+  df_distr_month_summary %>% filter(variable == "value_per_1000_maln_cases") %>% pull(dev_value)
+)
+```
+
+```{r}
+cor(
+  df_distr_month_summary %>% filter(variable == "value_per_1000_viol_cases") %>% pull(dev_value),
+  df_distr_month_summary %>% filter(variable == "value_girl_weighted_max_rainfall") %>% pull(dev_value)
+)
+```
+
+```{r}
+(
+  df_distr 
+  %>% filter(variable %in% c("value_per_1000_maln_cases", "value_per_1000_viol_cases"))
+  %>% pivot_wider(
+    id_cols = c(district, date),
+    names_from = "variable",
+    values_from = "value"
+  )
+  %>% mutate(
+    value_per_1000_viol_cases = lead(value_per_1000_viol_cases, n = 0)
+  )
+  %>% ggplot(
+    aes(x = value_per_1000_maln_cases, y = value_per_1000_viol_cases)
+  )
+  + geom_point(color = col_palette[2])
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size= 16),
+    axis.title.x = element_text(size = 16),
+    axis.title.y = element_blank(),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.8, 0.72),
+  )
+)
+```
+
+```{r}
+(
+  df_distr 
+  %>% mutate(
+    value_viol_cases_per_1000 = lead(value_viol_cases_per_1000, n = 1)
+  )
+  %>% select(
+    dev_value_utci_days_above_32_daily_max,
+    dev_value_spei,
+    dev_value_rainfall,
+    value_viol_cases_per_1000
+  )
+  %>% pivot_longer(
+    cols = -value_viol_cases_per_1000,
+    names_to = "variable",
+    values_to = "value"
+  )
+  %>% ggplot(
+    aes(x = value, y = value_viol_cases_per_1000, color = variable)
+  )
+  + geom_point()
+  + facet_wrap(
+    ~variable,
+    ncol = 1,
+    scales = "free"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size= 16),
+    axis.title.x = element_text(size = 16),
+    axis.title.y = element_blank(),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.8, 0.72),
+  )
+)
+  
+```
+
+## Comparison by Region
+
+### Karamoja
+
+```{r}
+#| fig-width: 5
+#| fig-height: 5
+
+(
+  sf_uga
+  %>% mutate(
+    region = if_else(
+      district %in% karamoja_region,
+      "Karamoja",
+      NA
+    )
+  )
+  %>% ggplot()
+  + geom_sf(
+    aes(fill = region)
+  )
+  + scale_fill_manual(
+    values = c("Karamoja" = col_palette[1]),
+    na.value = "transparent",
+    na.translate = FALSE
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.position = "right",
+    legend.direction = "vertical",
+    legend.key.spacing.y = unit(3, "pt"),
+    legend.margin = margin(0, 0, 0, 0, "pt")
+  )
+  + guides(
+    fill = "none"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "karamoja_region.png",
+  unit = "in"
+)
+```
+
+```{r}
+#| fig-width: 6.5
+#| fig-height: 8.5
+
+cols_to_plot <- c(
+  # "value_utci_days_above_32_daily_max",
+  # "value_spei",
+  # "value_rainfall_density",
+  # "dev_value_utci_days_above_32_daily_max",
+  "dev_value_girl_weighted_utci_max_above_32",
+  # "dev_value_spei",
+  "dev_value_girl_weighted_spei",
+  # "dev_value_rainfall_density",
+  "dev_value_pop_weighted_max_rainfall_density",
+  # "value_w_crop",
+  # "value_maln_cases_per_1000",
+  # "value_viol_cases_per_1000"
+  # "dev_value_maln_cases_per_1000",
+  "dev_value_per_1000_maln_cases",
+  # "dev_value_viol_cases_per_1000"
+  "dev_value_per_1000_viol_cases"
+)
+
+min_year <- min(year(df_reg$date))
+max_year <- max(year(df_reg$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+(
+  df_reg
+  %>% filter(
+    date < "2025-01-01",
+    variable %in% cols_to_plot,
+    region == "Karamoja"
+  )
+  # %>% pivot_longer(
+  #   cols = all_of(cols_to_plot),
+  #   names_to = "variable",
+  #   values_to = "value"
+  # )
+   %>% mutate(
+    variable = fct_relevel(
+      variable,
+      cols_to_plot
+    )
+  )
+  %>% ggplot(
+    aes(x = date, y = value)
+  )
+  + geom_hline(
+    yintercept = 0,
+    color = "black",
+    linetype = "dashed",
+    linewidth = 1
+  )
+  + geom_line(
+    linewidth = 1.2,
+    color = col_palette[1]
+  )
+  + facet_wrap(
+    ~ variable,
+    ncol = 1,
+    scales = "free_y",
+    labeller = as_labeller(c(
+      # "value_viol_cases_per_1000" = "Viol. per 1000",
+      # "value_maln_cases_per_1000" = "Maln. per 1000",
+      # "value_utci_days_above_32_daily_max" = "UTCI",
+      # "value_spei" = "SPEI",
+      # "value_rainfall_density" = "Rainfall"
+      "dev_value_per_1000_viol_cases" = "Viol. per 1000",
+      "dev_value_per_1000_maln_cases" = "Maln. per 1000",
+      "dev_value_girl_weighted_utci_max_above_32" = "UTCI",
+      "dev_value_girl_weighted_spei" = "SPEI",
+      "dev_value_pop_weighted_max_rainfall_density" = "Rainfall"
+    )),
+    strip.position = "left"
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    # limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    panel.spacing = unit(-1, "pt"),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 16),
+    strip.placement = "outside",
+    axis.title.y = element_blank(),
+    axis.title.x = element_text(size = 16),
+    axis.text.y = element_blank(),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "top",
+    legend.direction = "vertical",
+    legend.justification = "left",
+    axis.ticks.x = element_line(color = c(rep("black", num_years), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Value",
+    color = "Region"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+# ggsave(file.path(fig_dir, "viol_cases_over_time_by_region.png"))
+```
+
+```{r}
+(
+  df_distr
+  %>% mutate(
+    region = if_else(
+      district %in% karamoja_region,
+      "Karamoja",
+      "Rest of the country"
+    )
+  )
+  %>% filter(
+    variable %in% c(
+      "value_per_1000_viol_Female_5-9Yrs", 
+      "value_per_1000_viol_Female_10-19Yrs",
+      "value_per_1000_viol_Female_20+Yrs"
+    )
+  #   # district %in% distr_to_consider
+  #   district %in% elgon_region
+  )
+  %>% group_by(region, date, variable)
+  %>% summarise(
+    value = mean(value, na.rm = TRUE),
+    # maln = mean(value_maln_cases_per_1000, na.rm = TRUE),
+    # viol = mean(value_viol_cases_per_1000, na.rm = TRUE),
+    .groups = "drop"
+  )
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5.5
+
+min_year <- min(year(df_reg$date))
+max_year <- max(year(df_reg$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+
+
+p1 <- (
+  df_distr
+  %>% mutate(
+    region = if_else(
+      district %in% karamoja_region,
+      "Karamoja",
+      "Rest of the country"
+    )
+  )
+  %>% filter(
+    variable == "dev_value_per_1000_maln_cases"
+  #   # district %in% distr_to_consider
+  #   district %in% elgon_region
+  )
+  %>% group_by(region, date, variable)
+  %>% summarise(
+    value = mean(value, na.rm = TRUE),
+    # maln = mean(value_maln_cases_per_1000, na.rm = TRUE),
+    # viol = mean(value_viol_cases_per_1000, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ggplot(
+    aes(x = date, y = value, color = region, linetype = region)
+  )
+  + geom_line(
+    linewidth = 1.2,
+  )
+  + scale_color_manual(
+    values = c(
+      "Karamoja" = col_palette[1],
+      "Rest of the country" = "black"
+    )
+  )
+  + scale_linetype_manual(
+    values = c("Karamoja" = "solid", "Rest of the country" = "dashed"),
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    # limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 16),
+    strip.placement = "outside",
+    axis.title.y = element_blank(),
+    axis.title.x = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 15),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.7, 0.93),
+    axis.ticks.x = element_line(color = c(rep("black", num_years), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+  )
+)
+
+p2 <- (
+  df_distr
+  %>% filter(
+    variable %in% c(
+      "value_per_1000_viol_Female_5-9Yrs", 
+      "value_per_1000_viol_Female_10-19Yrs",
+      "value_per_1000_viol_Female_20+Yrs"
+    )
+  #   # district %in% distr_to_consider
+  #   district %in% elgon_region
+  )
+  %>% mutate(
+    region = if_else(
+      district %in% karamoja_region,
+      "Karamoja",
+      "Rest of the country"
+    ),
+    variable = fct_relevel(
+      variable,
+      "value_per_1000_viol_Female_5-9Yrs", 
+      "value_per_1000_viol_Female_10-19Yrs",
+      "value_per_1000_viol_Female_20+Yrs"
+    )
+  )
+  %>% group_by(region, date, variable)
+  %>% summarise(
+    value = mean(value, na.rm = TRUE),
+    # maln = mean(value_maln_cases_per_1000, na.rm = TRUE),
+    # viol = mean(value_viol_cases_per_1000, na.rm = TRUE),
+    .groups = "drop"
+  )
+  # %>% pivot_longer(
+  #   cols = c(maln, viol),
+  #   names_to = "variable",
+  #   values_to = "value"
+  # )
+  %>% ggplot(
+    aes(x = date, y = value, color = variable, linetype = region)
+  )
+  + geom_line(
+    linewidth = 1.2,
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    # limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + paletteer::scale_colour_paletteer_d(
+    "calecopal::sbchannel",
+    labels = c(
+      "value_per_1000_viol_Female_5-9Yrs" = "5-9",
+      "value_per_1000_viol_Female_10-19Yrs" = "10-19",
+      "value_per_1000_viol_Female_20+Yrs" = "20+"
+    )
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 16),
+    strip.placement = "outside",
+    axis.title.y = element_blank(),
+    axis.title.x = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 16),
+    legend.text = element_text(size = 15),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.7, 0.93),
+    axis.ticks.x = element_line(color = c(rep("black", num_years), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    color = "Age bracket"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+(
+  p1 / p2
+  + plot_layout(
+    axes = "collect_x"
+  )
+)
+
+ggsave(file.path(fig_dir, "viol_cases_over_time_kara.png"))
+```
+
+### Elgon
+
+```{r}
+#| fig-width: 6.5
+#| fig-height: 8.5
+
+cols_to_plot <- c(
+  # "value_utci_days_above_32_daily_max",
+  # "value_spei",
+  # "value_rainfall_density",
+  "dev_value_utci_days_above_32_daily_max",
+  "dev_value_spei",
+  "dev_value_rainfall_density",
+  # "value_w_crop",
+  # "value_maln_cases_per_1000",
+  # "value_viol_cases_per_1000"
+  "dev_value_maln_cases_per_1000",
+  "dev_value_viol_cases_per_1000"
+)
+
+min_year <- min(year(df_reg$date))
+max_year <- max(year(df_reg$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+(
+  df_reg
+  %>% filter(
+    date < "2025-01-01",
+    region == "Elgon"
+  )
+  %>% pivot_longer(
+    cols = all_of(cols_to_plot),
+    names_to = "variable",
+    values_to = "value"
+  )
+   %>% mutate(
+    variable = fct_relevel(
+      variable,
+      cols_to_plot
+    )
+  )
+  %>% ggplot(
+    aes(x = date, y = value)
+  )
+  + geom_hline(
+    yintercept = 0,
+    color = "black",
+    linetype = "dashed",
+    linewidth = 1
+  )
+  + geom_line(
+    linewidth = 1.2,
+    color = col_palette[3]
+  )
+  + facet_wrap(
+    ~ variable,
+    ncol = 1,
+    scales = "free_y",
+    labeller = as_labeller(c(
+      # "value_viol_cases_per_1000" = "Viol. per 1000",
+      # "value_maln_cases_per_1000" = "Maln. per 1000",
+      # "value_utci_days_above_32_daily_max" = "UTCI",
+      # "value_spei" = "SPEI",
+      # "value_rainfall_density" = "Rainfall"
+      "dev_value_viol_cases_per_1000" = "Viol. per 1000",
+      "dev_value_maln_cases_per_1000" = "Maln. per 1000",
+      "dev_value_utci_days_above_32_daily_max" = "UTCI",
+      "dev_value_spei" = "SPEI",
+      "dev_value_rainfall_density" = "Rainfall"
+    )),
+    strip.position = "left"
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    # limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    panel.spacing = unit(-1, "pt"),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 16),
+    strip.placement = "outside",
+    axis.title.y = element_blank(),
+    axis.title.x = element_text(size = 16),
+    axis.text.y = element_blank(),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "top",
+    legend.direction = "vertical",
+    legend.justification = "left",
+    axis.ticks.x = element_line(color = c(rep("black", num_years), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Value",
+    color = "Region"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+# ggsave(file.path(fig_dir, "viol_cases_over_time_by_region.png"))
+```
+
+### Focus on Mountain area
+
+```{r}
+#| fig-width: 5
+#| fig-height: 5
+
+distr_to_consider <- c(
+  "Bududa",
+  "Bukwo",
+  "Bulambuli",
+  "Kween",
+  "Manafwa",
+  "Mbale", 
+  "Sironko"
+)
+
+(
+  sf_uga
+  %>% mutate(
+    region = if_else(
+      # district %in% distr_to_consider,
+      district %in% elgon_region,
+      "Elgon",
+      NA
+    )
+  )
+  %>% ggplot()
+  + geom_sf(
+    aes(fill = region)
+  )
+  + scale_fill_manual(
+    values = c("Elgon" = "#ecc046"),
+    na.value = "transparent",
+    na.translate = FALSE
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.background = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text = element_blank(),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 16),
+    legend.background = element_blank(),
+    legend.position = "right",
+    legend.direction = "vertical",
+    legend.key.spacing.y = unit(3, "pt"),
+    legend.margin = margin(0, 0, 0, 0, "pt")
+  )
+  + guides(
+    fill = "none"
+  )
+)
+ggsave(
+  path = fig_dir,
+  filename = "elgon_region.png",
+  unit = "in"
+)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 3
+(
+  df_distr
+  %>% filter(variable == "value_per_1000_viol_cases")
+  %>% mutate(
+    region = if_else(
+      district %in% elgon_region,
+      "Elgon",
+      "Rest of the country"
+    ),
+  )
+  %>% group_by(region, date, variable)
+  %>% summarise(
+    value = mean(value, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ggplot(
+    aes(x = date, y = value, linetype = region)
+  )
+  + geom_line(
+    linewidth = 1.2,
+    color = "#61599DFF"
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    # limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 16),
+    strip.placement = "outside",
+    axis.title.y = element_text(size = 16),
+    axis.title.x = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 16),
+    legend.text = element_text(size = 15),
+    legend.position = "inside",
+    legend.position.inside = c(0.21, 0.78),
+    axis.ticks.x = element_line(color = c(rep("black", num_years), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Viol. per 1000",
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+ggsave(file.path(fig_dir, "viol_cases_over_time_elgon.png"))
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 5
+
+min_year <- min(year(df_reg$date))
+max_year <- max(year(df_reg$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+
+p1 <- (
+  df_flood
+  %>% filter(
+    date > "2023-10-31",
+    district %in% elgon_region
+  )
+  %>% group_by(date)
+  %>% summarise(
+    region_area = sum(district_area_km2, na.rm = TRUE),
+    region_flooded_area = sum(flooded_area_km2, na.rm = TRUE),
+    region_flooded_frac = region_flooded_area / region_area
+  )
+  %>% ungroup()
+  %>% group_by(
+    date = lubridate::ceiling_date(date, "month") - lubridate::days(1)
+  )
+  %>% summarise(
+    max_flooded_area = max(region_flooded_area, na.rm = TRUE),
+    max_flooded_frac = max(region_flooded_frac, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ggplot()
+  + geom_line(
+    aes(x = date, y = max_flooded_frac),
+    color = "#4C6FA1FF",
+    linewidth = 1.2
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    limits = c(min(df_reg$date), max(df_reg$date))
+  )
+  + scale_y_continuous(
+    labels = scales::percent_format(accuracy = 0.001)
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 16),
+    strip.placement = "outside",
+    axis.title.y = element_text(size = 16),
+    axis.title.x = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 16),
+    legend.text = element_text(size = 15),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.7, 0.93),
+    axis.ticks.x = element_line(color = c(rep("black", num_years), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Flooded area"
+  )
+)
+    
+
+p2 <- (
+  df_distr
+  %>% filter(
+    variable %in% c(
+      # "value_per_1000_viol_Female_5-9Yrs", 
+      "value_per_1000_viol_Female_10-19Yrs",
+      "value_per_1000_viol_Female_20+Yrs"
+    )
+  )
+  %>% mutate(
+    region = if_else(
+      district %in% elgon_region,
+      "Elgon",
+      "Rest of the country"
+    ),
+    variable = fct_relevel(
+      variable,
+      # "value_per_1000_viol_Female_5-9Yrs", 
+      "value_per_1000_viol_Female_10-19Yrs",
+      "value_per_1000_viol_Female_20+Yrs"
+    )
+  )
+  %>% group_by(region, date, variable)
+  %>% summarise(
+    value = mean(value, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ggplot(
+    aes(x = date, y = value, color = variable, linetype = region)
+  )
+  + geom_line(
+    linewidth = 1.2,
+  )
+  + scale_x_date(
+    breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+    labels = c(rep(c(""), num_years + 1), rep(years)),
+    # limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + scale_color_manual(
+    values = c(
+      "value_per_1000_viol_Female_10-19Yrs" = "#C36377FF",
+      "value_per_1000_viol_Female_20+Yrs" = "#F2AF4AFF"
+    ),
+    labels = c(
+      "value_per_1000_viol_Female_10-19Yrs" = "10-19",
+      "value_per_1000_viol_Female_20+Yrs" = "20+"
+    )
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 16),
+    strip.placement = "outside",
+    axis.title.y = element_text(size = 16),
+    axis.title.x = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 16),
+    legend.text = element_text(size = 15),
+    legend.position = "inside",
+    legend.position.inside = c(0.21, 0.78),
+    axis.ticks.x = element_line(color = c(rep("black", num_years), rep(NA, num_years + 1)))
+  )
+  + labs(
+    x = "Date",
+    y = "Viol. per 1000",
+    color = "Age bracket"
+  )
+  + guides(
+    linetype = "none"
+  )
+)
+
+(
+  p2 / p1
+  + plot_layout(
+     axes = "collect_x"
+  )
+)
+
+ggsave(file.path(fig_dir, "viol_cases_over_time_elgon_sep_age.png"))
+```
+
+# Disaster Analysis
+
+## Karamoja, 2022 Drought
+
+```{r}
+karamoja_2022_distr <- c(
+  "Napak", 
+  "Kaabong", 
+  "Kotido", 
+  "Moroto"
+)
+
+other_affected_areas <- c(
+  "Mbale",
+  "Kapchorwa",
+  "Sironko",
+  "Bulambuli",
+  "Bukedea",
+  "Bududa",
+  "Butaleja"
+)
+  
+```
+
+### Prices
+
+```{r}
+sf_food_prices_wfp_karamoja_2022 <- (
+  sf_food_prices_wfp_uga
+  %>% as.data.frame()
+  %>% filter(
+    commodity %in% commodities_to_plot,
+    !(admin2 %in% other_affected_areas),
+    date >= "2021-01-01",
+    date <= "2024-12-31"
+  )
+  %>% mutate(
+    karamoja_region = if_else(
+      admin2 %in% karamoja_2022_distr,
+      "Affected Areas",
+      "Rest of the country"
+    )
+  )
+  %>% mutate(
+    karamoja_region = factor(karamoja_region, c("Rest of the country", "Affected Areas"))
+  )
+  %>% group_by(date, karamoja_region, commodity)
+  %>% summarise(
+    price_q07 = quantile(price, probs = 0.07, na.rm = TRUE),
+    price_q50 = quantile(price, probs = 0.5, na.rm = TRUE),
+    price_q93 = quantile(price, probs = 0.93, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+min_year <- min(year(sf_food_prices_wfp_karamoja_2022$date))
+max_year <- max(year(sf_food_prices_wfp_karamoja_2022$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+
+(
+  sf_food_prices_wfp_karamoja_2022
+  %>% filter(commodity == "Maize (white)")
+  %>% ggplot()
+  + geom_rect(
+    data = sf_food_prices_wfp_karamoja_2022[1,],
+    xmin = as.Date("2022-07-01"),
+    xmax = as.Date("2022-12-01"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_ribbon(
+    aes(x = date, ymin = price_q07, ymax = price_q93, fill = karamoja_region),
+    alpha = 0.5
+  )
+  + geom_point(
+    aes(x = date, y = price_q50, color = karamoja_region, alpha = karamoja_region),
+    size = 2
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + scale_color_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_fill_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_alpha_manual(
+    values = c("Affected Areas" = 1, "Rest of the country" = 0.8)
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price (UGX/Kg)",
+    subtitle = "Median and 87% interval coverage",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+    fill = guide_legend(override.aes = list(alpha = 1))
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_maize_price_karamoja_2022.png")
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+
+(
+  sf_food_prices_wfp_karamoja_2022
+  %>% ggplot()
+  + geom_rect(
+    data = sf_food_prices_wfp_karamoja_2022 %>% distinct(commodity),
+    xmin = as.Date("2022-07-01"),
+    xmax = as.Date("2022-12-01"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_ribbon(
+    aes(x = date, ymin = price_q07, ymax = price_q93, fill = karamoja_region),
+    alpha = 0.5
+  )
+  + geom_point(
+    aes(x = date, y = price_q50, color = karamoja_region, alpha = karamoja_region),
+    size = 2
+  )
+  + facet_wrap(
+    ~commodity,
+    ncol = 1,
+    # strip.position = "right",
+    scales = "free_y"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15, face = "bold"),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + scale_color_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_fill_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_alpha_manual(
+    values = c("Affected Areas" = 1, "Rest of the country" = 0.8)
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price (UGX/Kg)",
+    subtitle = "Median and 87% interval coverage",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+    fill = guide_legend(override.aes = list(alpha = 1))
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_all_prices_karamoja_2022.png")
+)
+```
+
+### Price differential
+
+```{r}
+sf_food_price_diff_wfp_karamoja_2022 <- (
+  sf_food_prices_wfp_karamoja_2022
+  %>% select(
+    date,
+    karamoja_region,
+    commodity,
+    price_q50
+  )
+  %>% pivot_wider(
+    id_cols = c(date, commodity),
+    names_from = karamoja_region,
+    values_from = price_q50
+  )
+  %>% mutate(
+    price_diff = `Affected Areas` - `Rest of the country`
+  )
+  %>% filter(!is.na(price_diff))
+  %>% select(date, commodity, price_diff)
+)
+```
+
+### Violence VS Drought
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+(
+  sf_food_price_diff_wfp_karamoja_2022
+  %>% filter(commodity == "Maize (white)")
+  %>% ggplot()
+  + geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "black"
+  )
+  + geom_rect(
+    data = sf_food_price_diff_wfp_karamoja_2022[1,],
+    xmin = as.Date("2022-07-01"),
+    xmax = as.Date("2022-12-01"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  # + geom_point(
+  #   aes(x = date, y = price_diff),
+  #   size = 2,
+  #   color = "#0292b7"
+  # )
+  + geom_line(
+    data = df_utci_sgbv_reg  %>% filter(region == "Karamoja"),
+    aes(x = date, y = dev_from_reg_mean_cases_per_1000),
+    color = "#dc7726",
+    linewidth = 1.3
+  )
+  # + scale_y_continuous(
+  #   "Price diff. (UGX/Kg)",
+  #   sec.axis = sec_axis(~ ./10000, name = "Cases per 1000 people (dev.)")
+  # )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price diff. (UGX/Kg)",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_maize_price_diff_karamoja_2022.png")
+)
+```
+
+```{r}
+#| fig-width: 5.5
+#| fig-height: 10
+
+(
+  sf_food_price_diff_wfp_karamoja_2022
+  %>% ggplot()
+  + geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "black"
+  )
+  + geom_rect(
+    data = sf_food_price_diff_wfp_karamoja_2022 %>% distinct(commodity),
+    xmin = as.Date("2022-07-01"),
+    xmax = as.Date("2022-12-01"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_point(
+    aes(x = date, y = price_diff),
+    size = 2,
+    color = "#0292b7"
+  )
+  + facet_wrap(
+    ~commodity,
+    ncol = 1,
+    # strip.position = "right",
+    scales = "free_y"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15, face = "bold"),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "\u0394Price (UGX/Kg)",
+    title = "Price differential",
+    subtitle = "Karamoja vs rest of the country (mean)"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_all_price_diff_karamoja_2022.png")
+)
+```
+
+## Elgon
+
+```{r}
+affected_areas <- c(
+  "Mbale",
+  "Kapchorwa",
+  "Sironko",
+  "Bulambuli",
+  "Bukedea",
+  "Bududa",
+  "Butaleja"
+)
+```
+
+```{r}
+df_dis_emdat_elgon <- (
+  df_dis_emdat_month
+  %>% mutate(
+    affected = if_else(
+      location %in% affected_areas,
+      TRUE,
+      FALSE
+    ),
+    # date = as.Date(month)
+  )
+  %>% group_by(date, affected)
+  %>% summarise(
+    total_affected = sum(total_affected),
+    .groups = "drop"
+  )
+)
+```
+
+### Prices
+
+```{r}
+sf_food_prices_wfp_elgon <- (
+  sf_food_prices_wfp_uga
+  %>% as.data.frame()
+  %>% filter(
+    commodity %in% commodities_to_plot,
+    date >= "2018-01-01"
+  )
+  %>% mutate(
+    affected_areas = if_else(
+      admin2 %in% affected_areas,
+      "Affected Areas",
+      "Rest of the country"
+    )
+  )
+  %>% mutate(
+    affected_areas = factor(affected_areas, c("Rest of the country", "Affected Areas"))
+  )
+  %>% group_by(date, affected_areas, commodity)
+  %>% summarise(
+    price_q07 = quantile(price, probs = 0.07, na.rm = TRUE),
+    price_q50 = quantile(price, probs = 0.5, na.rm = TRUE),
+    price_q93 = quantile(price, probs = 0.93, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+min_year <- min(year(sf_food_prices_wfp_elgon$date))
+max_year <- max(year(sf_food_prices_wfp_elgon$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+coeff <- 30
+
+
+(
+  sf_food_prices_wfp_elgon
+  %>% filter(commodity == "Maize (white)")
+  %>% ggplot()
+  + geom_col(
+    data = df_dis_emdat_elgon %>% filter(affected),
+    mapping = aes(x = date, y = total_affected / coeff),
+    width = 20
+  )
+  + geom_ribbon(
+    aes(x = date, ymin = price_q07, ymax = price_q93, fill = affected_areas),
+    alpha = 0.5
+  )
+  + geom_point(
+    aes(x = date, y = price_q50, color = affected_areas, alpha = affected_areas),
+    size = 2
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    legend.position = "inside",
+    legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + scale_y_continuous(
+    "Price (UGX/Kg)",
+    sec.axis = sec_axis(transform = ~.*coeff, name = "# Affected")
+  )
+  + scale_color_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_fill_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_alpha_manual(
+    values = c("Affected Areas" = 1, "Rest of the country" = 0.8)
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price (UGX/Kg)",
+    subtitle = "Median and 87% interval coverage",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+    fill = guide_legend(override.aes = list(alpha = 1))
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_maize_price_elgon_2022.png")
+)
+```
+
+## Elgon, 2022 Flood
+
+```{r}
+other_affected_areas <- c(
+  "Napak", 
+  "Kaabong", 
+  "Kotido", 
+  "Moroto"
+)
+
+elgon_2022_distr <- c(
+  "Mbale",
+  "Kapchorwa",
+  "Sironko",
+  "Bulambuli",
+  "Bukedea",
+  "Bududa",
+  "Butaleja"
+)
+  
+```
+
+### Prices
+
+```{r}
+sf_food_prices_wfp_elgon_2022 <- (
+  sf_food_prices_wfp_uga
+  %>% as.data.frame()
+  %>% filter(
+    commodity %in% commodities_to_plot,
+    !(admin2 %in% other_affected_areas),
+    date >= "2021-01-01",
+    date <= "2024-12-31"
+  )
+  %>% mutate(
+    elgon_region = if_else(
+      admin2 %in% elgon_2022_distr,
+      "Affected Areas",
+      "Rest of the country"
+    )
+  )
+  %>% mutate(
+    elgon_region = factor(elgon_region, c("Rest of the country", "Affected Areas"))
+  )
+  %>% group_by(date, elgon_region, commodity)
+  %>% summarise(
+    price_q07 = quantile(price, probs = 0.07, na.rm = TRUE),
+    price_q50 = quantile(price, probs = 0.5, na.rm = TRUE),
+    price_q93 = quantile(price, probs = 0.93, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+min_year <- min(year(sf_food_prices_wfp_elgon_2022$date))
+max_year <- max(year(sf_food_prices_wfp_elgon_2022$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+(
+  sf_food_prices_wfp_elgon_2022
+  %>% filter(commodity == "Maize (white)")
+  %>% ggplot()
+  + geom_rect(
+    data = sf_food_prices_wfp_elgon_2022[1,],
+    xmin = as.Date("2022-07-30"),
+    xmax = as.Date("2022-08-05"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_ribbon(
+    aes(x = date, ymin = price_q07, ymax = price_q93, fill = elgon_region),
+    alpha = 0.5
+  )
+  + geom_point(
+    aes(x = date, y = price_q50, color = elgon_region, alpha = elgon_region),
+    size = 2
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + scale_color_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_fill_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_alpha_manual(
+    values = c("Affected Areas" = 1, "Rest of the country" = 0.8)
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price (UGX/Kg)",
+    subtitle = "Median and 87% interval coverage",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+    fill = guide_legend(override.aes = list(alpha = 1))
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_maize_price_elgon_2022.png")
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+
+(
+  sf_food_prices_wfp_elgon_2022
+  %>% ggplot()
+  + geom_rect(
+    data = sf_food_prices_wfp_elgon_2022 %>% distinct(commodity),
+    xmin = as.Date("2022-07-30"),
+    xmax = as.Date("2022-08-05"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_ribbon(
+    aes(x = date, ymin = price_q07, ymax = price_q93, fill = elgon_region),
+    alpha = 0.5
+  )
+  + geom_point(
+    aes(x = date, y = price_q50, color = elgon_region, alpha = elgon_region),
+    size = 2
+  )
+  + facet_wrap(
+    ~commodity,
+    ncol = 1,
+    # strip.position = "right",
+    scales = "free_y"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15, face = "bold"),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + scale_color_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_fill_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_alpha_manual(
+    values = c("Affected Areas" = 1, "Rest of the country" = 0.8)
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price (UGX/Kg)",
+    subtitle = "Median and 87% interval coverage",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+    fill = guide_legend(override.aes = list(alpha = 1))
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_all_prices_elgon_2022.png")
+)
+```
+
+### Price differential
+
+```{r}
+sf_food_price_diff_wfp_elgon_2022 <- (
+  sf_food_prices_wfp_elgon_2022
+  %>% select(
+    date,
+    elgon_region,
+    commodity,
+    price_q50
+  )
+  %>% pivot_wider(
+    id_cols = c(date, commodity),
+    names_from = elgon_region,
+    values_from = price_q50
+  )
+  %>% mutate(
+    price_diff = `Affected Areas` - `Rest of the country`
+  )
+  %>% filter(!is.na(price_diff))
+  %>% select(date, commodity, price_diff)
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+(
+  sf_food_price_diff_wfp_elgon_2022
+  %>% filter(commodity == "Maize (white)")
+  %>% ggplot()
+  + geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "black"
+  )
+  + geom_rect(
+    data = sf_food_price_diff_wfp_elgon_2022[1,],
+    xmin = as.Date("2022-07-30"),
+    xmax = as.Date("2022-08-05"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_point(
+    aes(x = date, y = price_diff),
+    size = 2,
+    color = "cornflowerblue"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price diff. (UGX/Kg)",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_maize_price_diff_elgon_2022.png")
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+
+(
+  sf_food_price_diff_wfp_elgon_2022
+  %>% ggplot()
+  + geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "black"
+  )
+  + geom_rect(
+    data = sf_food_price_diff_wfp_elgon_2022 %>% distinct(commodity),
+    xmin = as.Date("2022-07-30"),
+    xmax = as.Date("2022-08-05"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_point(
+    aes(x = date, y = price_diff),
+    size = 2,
+    color = "cornflowerblue"
+  )
+  + facet_wrap(
+    ~commodity,
+    ncol = 1,
+    # strip.position = "right",
+    scales = "free_y"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15, face = "bold"),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price diff. (UGX/Kg)",
+    title = "Price diff. comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_all_price_diff_elgon_2022.png")
+)
+```
+
+### Violence VS Flood
+
+```{r}
+df_dis_iom_mbale <- (
+  df_dis_iom 
+  # %>% filter(district == "Mbale")
+  %>% filter(district %in% elgon_region)
+  %>% merge(
+    df_utci_adm2 %>% select(district = adm2_name, pop),
+    by = "district",
+    all.x = TRUE
+  )
+  %>% group_by(date)
+  %>% summarise(
+    affected = sum(affected, na.rm = TRUE),
+    pop = sum(pop, na.rm = TRUE)
+  )
+  %>% mutate(
+    affected_per_1000 = 1000 * affected / pop
+  )
+)
+
+df_utci_sgbv_mbale <- (
+  df_utci_sgbv_adm2
+  %>% filter(
+    # region == "Elgon", 
+    # adm2_name != "Butaleja"
+    adm2_name == "Mbale"
+  )
+  %>% mutate(
+    cases_per_1000 = 1000 * cases / pop
+  )
+  %>% select(date, adm2_name, cases_per_1000)
+)
+  
+```
+
+```{r}
+(
+  ggplot()
+  + geom_point(
+    data = df_dis_iom_mbale,
+    aes(x = date, y = affected_per_1000),
+    size = 3,
+    color = "#dc7726"
+  )
+  + geom_line(
+    data = df_utci_sgbv_reg %>% filter(region == "Elgon"),
+    aes(x = date, y = dev_from_reg_mean_cases_per_1000 * 1000),
+    color = "#0292b7"
+  )
+  + theme(
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  # + scale_x_date(
+  #     breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+  #     labels = c(rep(c(""), num_years + 1), rep(years)),
+  #     limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  # )
+  + scale_y_continuous(
+    "Cases per 1000",
+    sec.axis = sec_axis(~ ./1000, "# Affected People")
+  )
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+data <- df_utci_sgbv_reg %>% filter(region == "Elgon")
+
+(
+  ggplot()
+  + geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "black"
+  )
+  + geom_rect(
+    data = data[1,],
+    xmin = as.Date("2022-07-30"),
+    xmax = as.Date("2022-08-05"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "darkgray",
+    alpha = 1
+  )
+  + geom_line(
+    data = df_utci_sgbv_reg,
+    aes(x = date, y = dev_from_reg_mean_cases_per_1000),
+    color = "#dc7726",
+    linewidth = 1.3
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date("2025-01-01"))
+  )
+  + labs(
+    x = "Date",
+    y = "STIs from SGBV (dev. cases per 1000)",
+    # title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+  )
+)
+# ggsave(
+#   filename = file.path(fig_dir, "uganda_maize_price_diff_karamoja_2022.png")
+# )
+```
+
+## Elgon, June 2019 Flood
+
+```{r}
+# elgon_2019_distr <- c(
+#   "Bududa",
+#   # "Bushenyi",
+#   # "Rukiga",
+#   "Sironko",
+#   "Mbale",
+#   "Butaleja"
+# )
+
+affected_distr <- c(
+  "Bududa", 
+  "Bukwo",
+  "Bulambuli",
+  "Kapchorwa",
+  "Kween",
+  "Manafwa", 
+  "Mbale", 
+  "Namisindwa",
+  "Sironko", 
+  "Tororo"
+)
+
+other_affected_distr <- c(
+  "Bushenyi",
+  "Rukiga"
+)
+  
+```
+
+```{r}
+(
+  ggplot(sf_uga %>% mutate(affected = if_else(adm2_name %in% affected_distr, TRUE, FALSE)))
+  + geom_sf(
+    aes(fill = affected)
+  )
+  + geom_sf(
+    data = sf_food_prices_wfp_uga_maize_latest,
+    color = "dodgerblue",
+    size = 5,
+  )
+  + scale_fill_manual(
+    values = c("TRUE" = "salmon", "FALSE" = "whitesmoke")
+  )
+  + theme_classic()
+)
+```
+
+### Prices
+
+```{r}
+sf_food_prices_wfp_elgon_2019 <- (
+  sf_food_prices_wfp_uga
+  %>% as.data.frame()
+  %>% filter(
+    commodity %in% commodities_to_plot,
+    date >= "2018-01-01",
+    date <= "2021-12-31"
+  )
+  %>% mutate(
+    affected = if_else(
+      admin2 %in% affected_distr,
+      "Affected Areas",
+      "Rest of the country"
+    )
+  )
+  %>% mutate(
+    affected = factor(affected, c("Rest of the country", "Affected Areas"))
+  )
+  %>% group_by(date, affected, commodity)
+  %>% summarise(
+    price_q07 = quantile(price, probs = 0.07, na.rm = TRUE),
+    price_q50 = quantile(price, probs = 0.5, na.rm = TRUE),
+    price_q93 = quantile(price, probs = 0.93, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+min_year <- min(year(sf_food_prices_wfp_elgon_2019$date))
+max_year <- max(year(sf_food_prices_wfp_elgon_2019$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+(
+  sf_food_prices_wfp_elgon_2019
+  %>% filter(commodity == "Maize (white)")
+  %>% ggplot()
+  + geom_rect(
+    data = sf_food_prices_wfp_elgon_2019[1,],
+    xmin = as.Date("2019-06-04"),
+    xmax = as.Date("2019-06-08"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_ribbon(
+    aes(x = date, ymin = price_q07, ymax = price_q93, fill = affected),
+    alpha = 0.5
+  )
+  + geom_point(
+    aes(x = date, y = price_q50, color = affected, alpha = affected),
+    size = 2
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[num_years], "-01-01")))
+  )
+  + scale_color_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_fill_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_alpha_manual(
+    values = c("Affected Areas" = 1, "Rest of the country" = 0.8)
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price (UGX/Kg)",
+    subtitle = "Median and 87% interval coverage",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+    fill = guide_legend(override.aes = list(alpha = 1))
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_maize_price_elgon_2019.png")
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+
+(
+  sf_food_prices_wfp_elgon_2019
+  %>% ggplot()
+  + geom_rect(
+    data = sf_food_prices_wfp_elgon_2019 %>% distinct(commodity),
+    xmin = as.Date("2019-06-04"),
+    xmax = as.Date("2019-06-08"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_ribbon(
+    aes(x = date, ymin = price_q07, ymax = price_q93, fill = affected),
+    alpha = 0.5
+  )
+  + geom_point(
+    aes(x = date, y = price_q50, color = affected, alpha = affected),
+    size = 2
+  )
+  + facet_wrap(
+    ~commodity,
+    ncol = 1,
+    # strip.position = "right",
+    scales = "free_y"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15, face = "bold"),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[num_years], "-01-01")))
+  )
+  + scale_color_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_fill_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_alpha_manual(
+    values = c("Affected Areas" = 1, "Rest of the country" = 0.8)
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price (UGX/Kg)",
+    subtitle = "Median and 87% interval coverage",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+    fill = guide_legend(override.aes = list(alpha = 1))
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_all_prices_elgon_2019.png")
+)
+```
+
+### Price differential
+
+```{r}
+sf_food_price_diff_wfp_elgon_2019 <- (
+  sf_food_prices_wfp_elgon_2019
+  %>% select(
+    date,
+    affected,
+    commodity,
+    price_q50
+  )
+  %>% pivot_wider(
+    id_cols = c(date, commodity),
+    names_from = affected,
+    values_from = price_q50
+  )
+  %>% mutate(
+    price_diff = `Affected Areas` - `Rest of the country`
+  )
+  %>% filter(!is.na(price_diff))
+  %>% select(date, commodity, price_diff)
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+(
+  sf_food_price_diff_wfp_elgon_2019
+  %>% filter(commodity == "Maize (white)")
+  %>% ggplot()
+  + geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "black"
+  )
+  + geom_rect(
+    data = sf_food_price_diff_wfp_elgon_2019[1,],
+    xmin = as.Date("2019-06-04"),
+    xmax = as.Date("2019-06-08"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_point(
+    aes(x = date, y = price_diff),
+    size = 2,
+    color = "cornflowerblue"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[num_years], "-01-01")))
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price diff. (UGX/Kg)",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_maize_price_diff_elgon_2019.png")
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+
+(
+  sf_food_price_diff_wfp_elgon_2019
+  %>% ggplot()
+  + geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "black"
+  )
+  + geom_rect(
+    data = sf_food_price_diff_wfp_elgon_2019 %>% distinct(commodity),
+    xmin = as.Date("2019-06-04"),
+    xmax = as.Date("2019-06-08"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_point(
+    aes(x = date, y = price_diff),
+    size = 2,
+    color = "cornflowerblue"
+  )
+  + facet_wrap(
+    ~commodity,
+    ncol = 1,
+    # strip.position = "right",
+    scales = "free_y"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15, face = "bold"),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[num_years], "-01-01")))
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price diff. (UGX/Kg)",
+    title = "Price diff. comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_all_price_diff_elgon_2019.png")
+)
+```
+
+## Elgon, April 2024 Flood
+
+```{r}
+affected_distr <- c(
+  "Mbale",
+  "Kapchorwa",
+  "Bulambuli",
+  "Bukedea", 
+  "Butaleja",
+  "Sironko",
+  "Bududa",
+  "Namisindwa"
+)
+
+# other_affected_distr <- c(
+#   "Bushenyi",
+#   "Rukiga"
+# )
+  
+```
+
+```{r}
+(
+  ggplot(sf_uga %>% mutate(affected = if_else(adm2_name %in% affected_distr, TRUE, FALSE)))
+  + geom_sf(
+    aes(fill = affected)
+  )
+  + geom_sf(
+    data = sf_food_prices_wfp_uga_maize_latest,
+    color = "dodgerblue",
+    size = 5,
+  )
+  + scale_fill_manual(
+    values = c("TRUE" = "salmon", "FALSE" = "whitesmoke")
+  )
+  + theme_classic()
+)
+```
+
+### Prices
+
+```{r}
+sf_food_prices_wfp_elgon_2024 <- (
+  sf_food_prices_wfp_uga
+  %>% as.data.frame()
+  %>% filter(
+    commodity %in% commodities_to_plot,
+    date >= "2023-01-01"
+  )
+  %>% mutate(
+    affected = if_else(
+      admin2 %in% affected_distr,
+      "Affected Areas",
+      "Rest of the country"
+    )
+  )
+  %>% mutate(
+    affected = factor(affected, c("Rest of the country", "Affected Areas"))
+  )
+  %>% group_by(date, affected, commodity)
+  %>% summarise(
+    price_q07 = quantile(price, probs = 0.07, na.rm = TRUE),
+    price_q50 = quantile(price, probs = 0.5, na.rm = TRUE),
+    price_q93 = quantile(price, probs = 0.93, na.rm = TRUE),
+    .groups = "drop"
+  )
+  %>% ungroup()
+)
+min_year <- min(year(sf_food_prices_wfp_elgon_2024$date))
+max_year <- max(year(sf_food_prices_wfp_elgon_2024$date))
+years <- seq(min_year, max_year, by = 1)
+num_years <- length(years)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+(
+  sf_food_prices_wfp_elgon_2024
+  %>% filter(commodity == "Maize (white)")
+  %>% ggplot()
+  + geom_rect(
+    data = sf_food_prices_wfp_elgon_2024[1,],
+    xmin = as.Date("2024-04-01"),
+    xmax = as.Date("2024-05-07"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_ribbon(
+    aes(x = date, ymin = price_q07, ymax = price_q93, fill = affected),
+    alpha = 0.5
+  )
+  + geom_point(
+    aes(x = date, y = price_q50, color = affected, alpha = affected),
+    size = 2
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[num_years] + 1, "-01-01")))
+  )
+  + scale_color_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_fill_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_alpha_manual(
+    values = c("Affected Areas" = 1, "Rest of the country" = 0.8)
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price (UGX/Kg)",
+    subtitle = "Median and 87% interval coverage",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+    fill = guide_legend(override.aes = list(alpha = 1))
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_maize_price_elgon_2024.png")
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+
+(
+  sf_food_prices_wfp_elgon_2024
+  %>% ggplot()
+  + geom_rect(
+    data = sf_food_prices_wfp_elgon_2024 %>% distinct(commodity),
+    xmin = as.Date("2024-04-01"),
+    xmax = as.Date("2024-05-07"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_ribbon(
+    aes(x = date, ymin = price_q07, ymax = price_q93, fill = affected),
+    alpha = 0.5
+  )
+  + geom_point(
+    aes(x = date, y = price_q50, color = affected, alpha = affected),
+    size = 2
+  )
+  + facet_wrap(
+    ~commodity,
+    ncol = 1,
+    # strip.position = "right",
+    scales = "free_y"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15, face = "bold"),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[num_years] + 1, "-01-01")))
+  )
+  + scale_color_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_fill_manual(
+    values = c("Affected Areas" = "#dc7726", "Rest of the country" = "#97DECE"),
+  )
+  + scale_alpha_manual(
+    values = c("Affected Areas" = 1, "Rest of the country" = 0.8)
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price (UGX/Kg)",
+    subtitle = "Median and 87% interval coverage",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+    fill = guide_legend(override.aes = list(alpha = 1))
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_all_prices_elgon_2024.png")
+)
+```
+
+### Price differential
+
+```{r}
+sf_food_price_diff_wfp_elgon_2024 <- (
+  sf_food_prices_wfp_elgon_2024
+  %>% select(
+    date,
+    affected,
+    commodity,
+    price_q50
+  )
+  %>% pivot_wider(
+    id_cols = c(date, commodity),
+    names_from = affected,
+    values_from = price_q50
+  )
+  %>% mutate(
+    price_diff = `Affected Areas` - `Rest of the country`
+  )
+  %>% filter(!is.na(price_diff))
+  %>% select(date, commodity, price_diff)
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+(
+  sf_food_price_diff_wfp_elgon_2024
+  %>% filter(commodity == "Maize (white)")
+  %>% ggplot()
+  + geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "black"
+  )
+  + geom_rect(
+    data = sf_food_price_diff_wfp_elgon_2024[1,],
+    xmin = as.Date("2024-04-01"),
+    xmax = as.Date("2024-04-07"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_point(
+    aes(x = date, y = price_diff),
+    size = 2,
+    color = "cornflowerblue"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[num_years] + 1, "-01-01")))
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price diff. (UGX/Kg)",
+    title = "Maize price comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_maize_price_diff_elgon_2024.png")
+)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+
+(
+  sf_food_price_diff_wfp_elgon_2024
+  %>% ggplot()
+  + geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "black"
+  )
+  + geom_rect(
+    data = sf_food_price_diff_wfp_elgon_2024 %>% distinct(commodity),
+    xmin = as.Date("2024-04-01"),
+    xmax = as.Date("2024-04-07"),
+    ymin = -Inf, 
+    ymax = Inf,
+    fill = "gray",
+    alpha = 0.4
+  )
+  + geom_point(
+    aes(x = date, y = price_diff),
+    size = 2,
+    color = "cornflowerblue"
+  )
+  + facet_wrap(
+    ~commodity,
+    ncol = 1,
+    # strip.position = "right",
+    scales = "free_y"
+  )
+  + theme(
+    panel.background = element_blank(),
+    panel.border = element_rect(fill = NA, color = "black", linewidth = 1),
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15, face = "bold"),
+    plot.background = element_blank(),
+    plot.title = element_text(size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 13, hjust = 0.5),
+    axis.title = element_text(size = 16),
+    axis.text.y = element_text(size = 15),
+    axis.text.x = element_text(size = 15),
+    legend.background = element_blank(),
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    # legend.position = "inside",
+    # legend.position.inside = c(0.25, 0.83),
+    axis.ticks.x = element_line(color = c(rep("black", num_years + 1), rep(NA, num_years + 1)))
+  )
+  + scale_x_date(
+      breaks = c(as.Date(paste0(c(years, years[length(years)] + 1), "-01-01")), as.Date(paste0(years, "-07-01"))),
+      labels = c(rep(c(""), num_years + 1), rep(years)),
+      limits = c(as.Date(paste0(years[1], "-01-01")), as.Date(paste0(years[num_years] + 1, "-01-01")))
+  )
+  + labs(
+    fill = "Location",
+    x = "Date",
+    y = "Price diff. (UGX/Kg)",
+    title = "Price diff. comparison"
+  )
+  + guides(
+    color = "none",
+    alpha = "none",
+  )
+)
+ggsave(
+  filename = file.path(fig_dir, "uganda_all_price_diff_elgon_2024.png")
+)
+```
+
+```{r}
+df_dis
+```

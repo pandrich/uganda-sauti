@@ -1,0 +1,172 @@
+---
+title: "Explore Uganda Census"
+format: html
+editor: visual
+---
+
+# Environment Setup
+
+```{r setup}
+library(tidyverse)
+library(sf)
+library(readxl)
+library(patchwork)
+library(paletteer)
+library(ggtext)
+library(scales)
+
+# Set random seed
+nb_name <- "Uganda - Exploration of census data"
+seed <- sum(sapply(str_split(nb_name, pattern = "", simplify = TRUE), FUN = utf8ToInt))
+
+# Folder structure
+root <- rprojroot::has_file("uganda-sauti.Rproj")$make_fix_file()
+raw_data_dir <- root("data/raw")
+proc_data_dir <- root("data/processed")
+fig_dir <- root("figures")
+dir.create(fig_dir, showWarnings = FALSE)
+src_dir <- root("src")
+dir.create(src_dir, showWarnings = FALSE)
+
+# Viz settings
+col_palette <- c("#dc7726", "#eebb93", "#ecc046", "#f6e0a3", "#0292b7", "#81c9db", "#97DECE", "#35A29F")
+```
+
+# Functions
+
+```{r}
+clean_col_name <- function(col) {
+  col <- str_to_lower(col)
+  col <- gsub("hh_", "", col)
+  col <- gsub(" ", "_", col)
+  col <- str_trim(col)
+  col
+}
+
+clean_variable <- function(r) {
+  r <- str_to_lower(r)
+  r <- gsub("county", "", r)
+  r <- str_trim(r)
+  r
+}
+```
+
+# Load data
+
+## Geometries
+
+From: https://data.humdata.org/dataset/cod-ab-uga
+
+```{r}
+sf_uga <- (
+  st_read(
+    dsn = file.path(
+      raw_data_dir,
+      "geographies",
+      "uga_admin_boundaries",
+      "uga_admin4.geojson"
+    )
+  )
+  %>% select(
+    adm1_name,
+    adm2_name,
+    adm3_name,
+    adm4_name,
+    lon = center_lon,
+    lat = center_lat
+  )
+)
+```
+
+## Metadata
+
+```{r}
+df_meta <- (
+  haven::read_dta(
+    file = file.path(
+      raw_data_dir,
+      "census",
+      "NPHC 2024-Users  File using cpro_extract_10_perc_metadata.dta"
+    )
+  )
+)
+```
+
+
+## Agriculture
+
+```{r}
+df_agr <- (
+  haven::read_dta(
+    file = file.path(
+      raw_data_dir,
+      "census",
+      "NPHC 2024-Users  File using cpro_extract_Agriculture_module_data.dta"
+    )
+  )
+)
+```
+
+
+## Census
+
+```{r}
+df_cen <- (
+  haven::read_dta(
+    file = file.path(
+      raw_data_dir,
+      "census",
+      "NPHC 2024-Users  File using cpro_extract_Population_record_data.dta"
+    )
+  )
+  
+)
+```
+
+```{r}
+(
+  df_cen
+  %>% rename_with(clean_col_name)
+  %>% mutate(
+    across(where(is.character), ~ clean_variable(.)),
+    female = as.numeric(p3 == 2),
+    religion = case_when(
+      p9 == 11 ~ "Catholic",
+      p9 == 12 ~ "Anglican",
+      p9 == 13 ~ "Seventh Day Adventist",
+      p9 == 14 ~ "Muslim",
+      p9 == 15 ~ "Pentecostal",
+      p9 == 16 ~ "Orthodox",
+      p9 == 17 ~ "Bahai",
+      p9 == 18 ~ "Buddhist",
+      p9 == 19 ~ "Jehovah's Witness",
+      p9 == 20 ~ "Traditional",
+      p9 == 21 ~ "No Religion",
+      p9 == 96 ~ "Other"
+    ),
+    health_insurance = case_when(
+      p29 == 1 ~ 1,
+      p29 == 2 ~ 0,
+      .default = NA
+    ),
+  )
+  %>% select(
+    district,
+    county = countyn,
+    constituency = consituency,
+    subcounty = subcountyn,
+    parish = parishn,
+    age = p6,
+    female,
+    religion,
+    health_insurance,
+    occupation = p52,
+    
+    
+)
+```
+
+```{r}
+colnames(df_cen)
+```
+
