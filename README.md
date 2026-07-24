@@ -1,2 +1,2 @@
 # uganda-sauti
-Analysis of SAUTI call centre data
+Analysis of gender based violence data from Uganda.
